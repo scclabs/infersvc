@@ -11,7 +11,7 @@ CNCF `llm-d` 提供了业界领先的 **南向（Southbound）模型池内调度
 1. **原语过于底层，不适合直接暴露给租户**：部署一个生产级模型需要手工拼装 `InferencePool`、`EPP` Deployment/ConfigMap、`HTTPRoute`、`LeaderWorkerSet`、`KEDA ScaledObject` 等近十种资源，租户极易配错参数。
 2. **缺乏与模型仓库及 RL 训练热通道的原生闭环**：`llm-d` 默认假设模型通过静态路径或 `HF_TOKEN` 拉取，缺乏与 Harbor OCI 预热缓存（`ModelHub`）的自动绑定，也未内置强化学习每步在线更新权重时的 **“流量排空 + 权重刷写 + 全局 KV Cache 清空”** 原子协调机制。
 3. **缺乏北向商业多租户治理与 Token 账本**：`llm-d` 只关心后端 Pod 饱和度，不处理用户 API Key 鉴权、预付费余额熔断、流式 Output Token 后扣减限速以及防客户端中途断流逃单的计量审计。
-4. **缺乏与平台算力计费体系对齐**：对于租户独占部署的 GPU 推理池，需要与 `TrainJob` / `DevPilot` 完全对齐的按运行段落计费（`segments[]`）与抢占式（`Spot`）生命周期管理。
+4. **缺乏与平台算力计费体系对齐**：对于租户独占部署的 GPU 推理池，需要与 `TrainJob` / `DevBox` 完全对齐的按运行段落计费（`segments[]`）与抢占式（`Spot`）生命周期管理。
 
 因此，InferSvc 定位为 **`llm-d` 与 Envoy AI Gateway 之上的声明式平台控制面与商业治理层**。
 
@@ -93,7 +93,7 @@ LLM 请求在进入网关时只能预估或读取输入长度，无法预知最�
 - 若连接因客户端取消（HTTP Context Canceled）、超时或后端崩溃提前中断导致缺失 `usage` 帧，**立即触发兜底逻辑**：对输入 Prompt + 已成功写回客户端缓冲区的增量文本执行本地快速 Tokenizer 计数，生成标记为 `completion_state="aborted"` 的补偿账单，确保“算力一经消耗即准确入账”。
 
 ### D8：计量颗粒度原生对齐 Prefix Cache 与深度思考模型
-账单事件结构原生拆分四个核心计费字段：`prompt_tokens`（未命中缓存的新算输入）、`cached_prompt_tokens`（命中 `llm-d` Prefix Cache 的输入，支持平台向客户推出缓存命中折扣价）、`completion_tokens`（常规输出）与 `reasoning_tokens`（思维链输出），并通过唯一 `request_id` 写入 Kafka，由下游消费端幂等入库 ClickHouse / `kubemeter`。
+账单事件结构原生拆分四个核心计费字段：`prompt_tokens`（未命中缓存的新算输入）、`cached_prompt_tokens`（命中 `llm-d` Prefix Cache 的输入，支持平台向客户推出缓存命中折扣价）、`completion_tokens`（常规输出）与 `reasoning_tokens`（思维链输出），并通过唯一 `request_id` 写入 Kafka，由下游消费端幂等入库 ClickHouse / `metering`。
 
 ### D9：共享池强制注入租户 Prefix Cache Salt（防御 TTFT 侧信道攻击）
 在平台公共 MaaS 池和共享基座 Multi-LoRA 池中，若开启全局 Prefix-Cache 复用且不加隔离，攻击者可通过构造候选敏感前缀并测量 `TTFT`（首字延迟是否骤降）反推其他租户刚刚提交过的私有 System Prompt 或合同片段。
@@ -102,7 +102,7 @@ LLM 请求在进入网关时只能预估或读取输入长度，无法预知最�
 ### D10：摒弃 GPU 利用率 HPA，全面转向 KEDA + `llm-d` EPP 饱和度弹性
 vLLM 启动即预分配 90% 显存，且 Decode 阶段受限于显存带宽而非算力利用率，传统 CPU/GPU HPA 完全失真。InferSvc 自动为开启弹性的 `InferenceService` 生成 `KEDA ScaledObject`，基于 EPP 汇总的 **池级排队请求数（Queue Depth）、平均 KV Cache 占用率、以及预测 TTFT 违约率** 进行扩缩容。
 
-### D11：独占推理池商业计费对齐 `TrainJob` / `DevPilot`
+### D11：独占推理池商业计费对齐 `TrainJob` / `DevBox`
 当租户选择独占 GPU 部署专属 `InferenceService` 时，不再按单次调用 Token 计费，而是按**实际占用的 GPU 实例时长**计费：
 - 复用与 `TrainJob` 一致的定点金额字符串 `pricePerHour`、`billingMode`（`OnDemand` | `Spot`）与 `status.segments[]` 计费段模型；
 - 计费起点严格定义为“副本组 Ready 可承接流量时刻”（**不含前期 `ModelCache` 预热阶段**），扩缩容发生时自动闭合旧副本数计费段并开启新副本数计费段，账目清晰可核对。

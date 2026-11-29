@@ -1,6 +1,6 @@
 # Build the manager binary
 ARG BASE_IMAGE=golang:1.26
-FROM ${BASE_IMAGE} AS builder
+FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
@@ -16,5 +16,7 @@ FROM gcr.io/distroless/static:nonroot
 WORKDIR /
 COPY --from=builder /workspace/manager .
 USER 65532:65532
+
+LABEL org.opencontainers.image.source="https://github.com/scclabs/infersvc"
 
 ENTRYPOINT ["/manager"]
