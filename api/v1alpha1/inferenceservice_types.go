@@ -1,0 +1,355 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// +kubebuilder:validation:Enum=Running;Stopped
+type DesiredState string
+
+const (
+	DesiredStateRunning DesiredState = "Running"
+	DesiredStateStopped DesiredState = "Stopped"
+)
+
+// +kubebuilder:validation:Enum=DedicatedTenant;PublicMaaS;SharedMultiLoRA;RLRollout
+type PoolMode string
+
+const (
+	PoolModeDedicatedTenant PoolMode = "DedicatedTenant"
+	PoolModePublicMaaS      PoolMode = "PublicMaaS"
+	PoolModeSharedMultiLoRA PoolMode = "SharedMultiLoRA"
+	PoolModeRLRollout       PoolMode = "RLRollout"
+)
+
+// +kubebuilder:validation:Enum=OnDemand;Spot
+type BillingMode string
+
+const (
+	BillingModeOnDemand BillingMode = "OnDemand"
+	BillingModeSpot     BillingMode = "Spot"
+)
+
+// +kubebuilder:validation:Enum=vllm;sglang;triton
+type EngineType string
+
+const (
+	EngineVLLM   EngineType = "vllm"
+	EngineSGLang EngineType = "sglang"
+	EngineTriton EngineType = "triton"
+)
+
+// +kubebuilder:validation:Enum=Auto;SingleNode;MultiNode;Disaggregated
+type TopologyMode string
+
+const (
+	TopologyAuto          TopologyMode = "Auto"
+	TopologySingleNode    TopologyMode = "SingleNode"
+	TopologyMultiNode     TopologyMode = "MultiNode"
+	TopologyDisaggregated TopologyMode = "Disaggregated"
+)
+
+// +kubebuilder:validation:Enum=Heuristic;PreciseEvents
+type KVCacheRoutingMode string
+
+const (
+	KVCacheRoutingHeuristic     KVCacheRoutingMode = "Heuristic"
+	KVCacheRoutingPreciseEvents KVCacheRoutingMode = "PreciseEvents"
+)
+
+// +kubebuilder:validation:Enum=RollingUpdate;Canary;ManualBatch
+type RolloutStrategy string
+
+const (
+	RolloutRollingUpdate RolloutStrategy = "RollingUpdate"
+	RolloutCanary        RolloutStrategy = "Canary"
+	RolloutManualBatch   RolloutStrategy = "ManualBatch"
+)
+
+// ServicePhase represents the reconciled status of an InferenceService.
+type ServicePhase string
+
+const (
+	ServicePhasePending      ServicePhase = "Pending"
+	ServicePhaseWarmingCache ServicePhase = "WarmingCache"
+	ServicePhaseStarting     ServicePhase = "Starting"
+	ServicePhaseReady        ServicePhase = "Ready"
+	ServicePhaseUpdating     ServicePhase = "Updating"
+	ServicePhaseDegraded     ServicePhase = "Degraded"
+	ServicePhaseStopped      ServicePhase = "Stopped"
+)
+
+// InferEngineSpec configures the model serving engine container.
+type InferEngineSpec struct {
+	// +kubebuilder:default=vllm
+	// +optional
+	Type EngineType `json:"type,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	Image string `json:"image"`
+	// +optional
+	MaxModelLen int32 `json:"maxModelLen,omitempty"`
+	// +optional
+	GPUMemoryUtilization string `json:"gpuMemoryUtilization,omitempty"`
+	// +optional
+	ExtraArgs []string `json:"extraArgs,omitempty"`
+	// +optional
+	Env []corev1.EnvVar `json:"env,omitempty"`
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+}
+
+// InferDisaggRoleSpec configures prefill or decode pools for Disaggregated topology.
+type InferDisaggRoleSpec struct {
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	Replicas int32 `json:"replicas,omitempty"`
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	TensorParallelSize int32 `json:"tensorParallelSize,omitempty"`
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	PipelineParallelSize int32 `json:"pipelineParallelSize,omitempty"`
+	// +optional
+	ResourcesPerWorker WorkerResources `json:"resourcesPerWorker,omitempty"`
+}
+
+// InferTopologySpec declares single-node, multi-node LWS, or P/D-disaggregated topology.
+type InferTopologySpec struct {
+	// +kubebuilder:default=Auto
+	// +optional
+	Mode TopologyMode `json:"mode,omitempty"`
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	Replicas int32 `json:"replicas,omitempty"`
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	TensorParallelSize int32 `json:"tensorParallelSize,omitempty"`
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	PipelineParallelSize int32 `json:"pipelineParallelSize,omitempty"`
+	// +optional
+	ExpertParallel bool `json:"expertParallel,omitempty"`
+	// KVTransferBackend sets the P/D transfer backend ("nixl-rdma" or "mooncake-rdma").
+	// +optional
+	KVTransferBackend string `json:"kvTransferBackend,omitempty"`
+	// +optional
+	ResourcesPerWorker WorkerResources `json:"resourcesPerWorker,omitempty"`
+	// +optional
+	PrefillPool *InferDisaggRoleSpec `json:"prefillPool,omitempty"`
+	// +optional
+	DecodePool *InferDisaggRoleSpec `json:"decodePool,omitempty"`
+}
+
+// RoutingAndCacheSpec configures llm-d EPP routing and multi-tier KV caching.
+type RoutingAndCacheSpec struct {
+	// +kubebuilder:default=Heuristic
+	// +optional
+	KVCacheRoutingMode KVCacheRoutingMode `json:"kvCacheRoutingMode,omitempty"`
+	// +optional
+	EnforceTenantCacheSalt bool `json:"enforceTenantCacheSalt,omitempty"`
+	// +optional
+	CPUOffloadGiB int32 `json:"cpuOffloadGiB,omitempty"`
+	// +optional
+	TargetTTFTMilliseconds int32 `json:"targetTTFTMilliseconds,omitempty"`
+	// +optional
+	TargetTPOTMilliseconds int32 `json:"targetTPOTMilliseconds,omitempty"`
+	// EPPImage optionally overrides the Endpoint Picker deployment image.
+	// +optional
+	EPPImage string `json:"eppImage,omitempty"`
+}
+
+// MultiLoRASpec declares capacity bounds for dynamically loaded LoRA adapters.
+type MultiLoRASpec struct {
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// +optional
+	MaxActiveLoRAsPerReplica int32 `json:"maxActiveLoRAsPerReplica,omitempty"`
+	// +optional
+	MaxCPULoRAsPerReplica int32 `json:"maxCPULoRAsPerReplica,omitempty"`
+	// +optional
+	MaxLoRARank int32 `json:"maxLoRARank,omitempty"`
+}
+
+// InferCronSchedule overrides autoscaling bounds during a UTC hour window.
+type InferCronSchedule struct {
+	Name string `json:"name"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=23
+	StartHourUTC int32 `json:"startHourUTC"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=23
+	EndHourUTC int32 `json:"endHourUTC"`
+	// +optional
+	MinReplicas *int32 `json:"minReplicas,omitempty"`
+	// +optional
+	MaxReplicas *int32 `json:"maxReplicas,omitempty"`
+	// DaysOfWeek uses Go time.Weekday (0=Sunday .. 6=Saturday). Empty matches every day.
+	// +optional
+	DaysOfWeek []int32 `json:"daysOfWeek,omitempty"`
+}
+
+// AutoscalingSpec configures KEDA/HPA scaling and scheduled windows.
+type AutoscalingSpec struct {
+	// +optional
+	MinReplicas *int32 `json:"minReplicas,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	MaxReplicas int32 `json:"maxReplicas"`
+	// +optional
+	ScaleUpQueueDepthThreshold int32 `json:"scaleUpQueueDepthThreshold,omitempty"`
+	// +optional
+	ScaleUpKVCacheThresholdPercent int32 `json:"scaleUpKVCacheThresholdPercent,omitempty"`
+	// +optional
+	StabilizationWindowSeconds int32 `json:"stabilizationWindowSeconds,omitempty"`
+	// +optional
+	CronSchedules []InferCronSchedule `json:"cronSchedules,omitempty"`
+}
+
+// RolloutSpec configures staged deployment updates or canary splits.
+type RolloutSpec struct {
+	// +kubebuilder:default=RollingUpdate
+	// +optional
+	Strategy RolloutStrategy `json:"strategy,omitempty"`
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	CanaryWeight int32 `json:"canaryWeight,omitempty"`
+	// +optional
+	MaxSurge int32 `json:"maxSurge,omitempty"`
+	// +optional
+	MaxUnavailable int32 `json:"maxUnavailable,omitempty"`
+	// Action accepts "promote" or "rollback" for ManualBatch/Canary transitions.
+	// +optional
+	Action string `json:"action,omitempty"`
+}
+
+// InferPort declares an extra container/service port.
+type InferPort struct {
+	Name     string          `json:"name"`
+	Port     int32           `json:"port"`
+	Protocol corev1.Protocol `json:"protocol,omitempty"`
+}
+
+// InferVolume declares an extra PVC mount into worker containers.
+type InferVolume struct {
+	Name      string `json:"name"`
+	ClaimName string `json:"claimName"`
+	MountPath string `json:"mountPath"`
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+	// +optional
+	ReadOnly bool `json:"readOnly,omitempty"`
+}
+
+// InferenceServiceSpec defines the desired serving pool topology and policies.
+type InferenceServiceSpec struct {
+	// +optional
+	DisplayName string `json:"displayName,omitempty"`
+	// +kubebuilder:default=Running
+	// +optional
+	DesiredState DesiredState `json:"desiredState,omitempty"`
+	// +kubebuilder:default=DedicatedTenant
+	// +optional
+	PoolMode PoolMode `json:"poolMode,omitempty"`
+	// +kubebuilder:default=OnDemand
+	// +optional
+	BillingMode BillingMode `json:"billingMode,omitempty"`
+	// +optional
+	PricePerReplicaHour string `json:"pricePerReplicaHour,omitempty"`
+	// +optional
+	QueueName string `json:"queueName,omitempty"`
+	// +optional
+	InstanceType string `json:"instanceType,omitempty"`
+	// +optional
+	ModelRef ModelRef        `json:"modelRef,omitempty"`
+	Engine   InferEngineSpec `json:"engine"`
+	// +optional
+	Topology InferTopologySpec `json:"topology,omitempty"`
+	// +optional
+	RoutingAndCache RoutingAndCacheSpec `json:"routingAndCache,omitempty"`
+	// +optional
+	MultiLoRA *MultiLoRASpec `json:"multiLoRA,omitempty"`
+	// +optional
+	Autoscaling *AutoscalingSpec `json:"autoscaling,omitempty"`
+	// +optional
+	Rollout *RolloutSpec `json:"rollout,omitempty"`
+	// +optional
+	ExtraPorts []InferPort `json:"extraPorts,omitempty"`
+	// +optional
+	Volumes []InferVolume `json:"volumes,omitempty"`
+}
+
+// InferenceServiceStatus reports observed compilation, llm-d endpoints, and billing segments.
+type InferenceServiceStatus struct {
+	Phase              ServicePhase       `json:"phase,omitempty"`
+	Message            string             `json:"message,omitempty"`
+	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
+	ActiveModelDigest  string             `json:"activeModelDigest,omitempty"`
+	BoundModelCache    string             `json:"boundModelCache,omitempty"`
+	InferencePoolName  string             `json:"inferencePoolName,omitempty"`
+	EPPServiceEndpoint string             `json:"eppServiceEndpoint,omitempty"`
+	ReadyReplicas      int32              `json:"readyReplicas,omitempty"`
+	DesiredReplicas    int32              `json:"desiredReplicas,omitempty"`
+	ActiveLoRABindings int32              `json:"activeLoRABindings,omitempty"`
+	CurrentRevision    string             `json:"currentRevision,omitempty"`
+	CanaryRevision     string             `json:"canaryRevision,omitempty"`
+	Segments           []BillingSegment   `json:"segments,omitempty"`
+	Conditions         []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=isvc
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Ready",type=integer,JSONPath=`.status.readyReplicas`
+// +kubebuilder:printcolumn:name="Desired",type=integer,JSONPath=`.status.desiredReplicas`
+// +kubebuilder:printcolumn:name="EPP",type=string,JSONPath=`.status.eppServiceEndpoint`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// InferenceService declares a distributed inference model pool backed by Deployments/LWS and llm-d.
+type InferenceService struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   InferenceServiceSpec   `json:"spec,omitempty"`
+	Status InferenceServiceStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// InferenceServiceList contains a list of InferenceService.
+type InferenceServiceList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []InferenceService `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(scheme *runtime.Scheme) error {
+		scheme.AddKnownTypes(SchemeGroupVersion, &InferenceService{}, &InferenceServiceList{})
+		return nil
+	})
+}

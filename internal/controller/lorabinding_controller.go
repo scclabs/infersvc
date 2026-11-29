@@ -1,0 +1,183 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	v1 "github.com/wutz/inferpilot/api/v1alpha1"
+)
+
+// LoRABindingReconciler validates adapter compatibility and registers active LoRAs for SharedMultiLoRA pools.
+type LoRABindingReconciler struct {
+	client.Client
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+}
+
+func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	var binding v1.LoRABinding
+	if err := r.Get(ctx, req.NamespacedName, &binding); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !binding.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	binding.Status.ObservedGeneration = binding.Generation
+	targetNS := binding.Spec.TargetBaseServiceRef.Namespace
+	if targetNS == "" {
+		targetNS = binding.Namespace
+	}
+
+	var baseSvc v1.InferenceService
+	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: binding.Spec.TargetBaseServiceRef.Name}, &baseSvc); err != nil {
+		binding.Status.Phase = v1.LoRAPhaseFailed
+		binding.Status.Message = fmt.Sprintf("Target InferenceService %s/%s not found", targetNS, binding.Spec.TargetBaseServiceRef.Name)
+		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
+			Type: condReady, Status: metav1.ConditionFalse, Reason: "TargetNotFound",
+			Message: binding.Status.Message, ObservedGeneration: binding.Generation,
+		})
+		return ctrl.Result{}, r.Status().Update(ctx, &binding)
+	}
+
+	if baseSvc.Spec.PoolMode != v1.PoolModeSharedMultiLoRA || baseSvc.Spec.MultiLoRA == nil || !baseSvc.Spec.MultiLoRA.Enabled {
+		binding.Status.Phase = v1.LoRAPhaseFailed
+		binding.Status.Message = "Target InferenceService does not have SharedMultiLoRA enabled"
+		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
+			Type: condReady, Status: metav1.ConditionFalse, Reason: "MultiLoRADisabled",
+			Message: binding.Status.Message, ObservedGeneration: binding.Generation,
+		})
+		return ctrl.Result{}, r.Status().Update(ctx, &binding)
+	}
+
+	if err := r.validateArtifactRankAndBase(ctx, &binding, &baseSvc); err != nil {
+		binding.Status.Phase = v1.LoRAPhaseFailed
+		binding.Status.Message = err.Error()
+		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
+			Type: condReady, Status: metav1.ConditionFalse, Reason: "IncompatibleAdapter",
+			Message: binding.Status.Message, ObservedGeneration: binding.Generation,
+		})
+		return ctrl.Result{}, r.Status().Update(ctx, &binding)
+	}
+
+	if err := r.syncLoRAConfigMap(ctx, &baseSvc); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	binding.Status.Phase = v1.LoRAPhaseActive
+	binding.Status.Message = ""
+	binding.Status.LoadedReplicas = baseSvc.Status.ReadyReplicas
+	binding.Status.RegisteredInEPP = true
+	meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
+		Type: condReady, Status: metav1.ConditionTrue, Reason: "Active",
+		Message: "LoRA adapter registered with base pool", ObservedGeneration: binding.Generation,
+	})
+	if err := r.Status().Update(ctx, &binding); err != nil {
+		return ctrl.Result{}, err
+	}
+	log.V(1).Info("Reconciled LoRABinding", "name", binding.Name, "model", binding.Spec.ExposedModelName)
+	return ctrl.Result{}, nil
+}
+
+func (r *LoRABindingReconciler) validateArtifactRankAndBase(
+	ctx context.Context,
+	binding *v1.LoRABinding,
+	baseSvc *v1.InferenceService,
+) error {
+	artNS := binding.Spec.AdapterArtifactRef.Namespace
+	if artNS == "" {
+		artNS = binding.Namespace
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	art := &unstructured.Unstructured{}
+	art.SetGroupVersionKind(schema.GroupVersionKind{
+		Group: modelDockAPIGroup, Version: modelDockAPIVersion, Kind: "ModelArtifact",
+	})
+	err := reader.Get(ctx, types.NamespacedName{Namespace: artNS, Name: binding.Spec.AdapterArtifactRef.Name}, art)
+	if isCRDNotInstalled(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if maxRank := baseSvc.Spec.MultiLoRA.MaxLoRARank; maxRank > 0 {
+		rank, found, _ := unstructured.NestedInt64(art.Object, "spec", "loraSpec", "rank")
+		if found && int32(rank) > maxRank {
+			return fmt.Errorf("adapter lora rank %d exceeds base maxLoRARank %d", rank, maxRank)
+		}
+	}
+	return nil
+}
+
+func (r *LoRABindingReconciler) syncLoRAConfigMap(ctx context.Context, baseSvc *v1.InferenceService) error {
+	list := &v1.LoRABindingList{}
+	if err := r.List(ctx, list); err != nil {
+		return err
+	}
+	var models []string
+	for i := range list.Items {
+		b := &list.Items[i]
+		ns := b.Spec.TargetBaseServiceRef.Namespace
+		if ns == "" {
+			ns = b.Namespace
+		}
+		if ns == baseSvc.Namespace && b.Spec.TargetBaseServiceRef.Name == baseSvc.Name {
+			models = append(models, b.Spec.ExposedModelName)
+		}
+	}
+	slices.Sort(models)
+	raw, _ := json.Marshal(models)
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      baseSvc.Name + "-lora-bindings",
+			Namespace: baseSvc.Namespace,
+			Labels: map[string]string{
+				v1.LabelManagedBy: v1.ManagedBy,
+				v1.LabelService:   baseSvc.Name,
+			},
+		},
+		Data: map[string]string{"adapters.json": string(raw)},
+	}
+	return serverSideApply(ctx, r.Client, cm)
+}
+
+func (r *LoRABindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&v1.LoRABinding{}).
+		Named("lorabinding").
+		Complete(r)
+}

@@ -1,0 +1,103 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+const (
+	// LabelWorkspaceName identifies the Workspace v2 name on a Namespace or CR.
+	LabelWorkspaceName = "workspace.wutz.dev/name"
+	// LabelWorkspaceProject is the legacy tenant project label kept for compatibility.
+	LabelWorkspaceProject = "workspace.wutz.dev/project"
+	// LabelInstanceType stamps the requested Workspace InstanceType onto Pods.
+	LabelInstanceType = "workspace.wutz.dev/instance-type"
+	// LabelQueueName is the standard Kueue LocalQueue label.
+	LabelQueueName = "kueue.x-k8s.io/queue-name"
+	// LabelManagedBy identifies Kubernetes objects managed by InferPilot.
+	LabelManagedBy = "app.kubernetes.io/managed-by"
+	// ManagedBy is the LabelManagedBy value written by InferPilot controllers.
+	ManagedBy = "inferpilot"
+	// LabelService links workloads, Services, and EPP objects back to their InferenceService.
+	LabelService = "inferpilot.wutz.dev/service"
+	// LabelRole identifies the serving role ("serving", "canary", "prefill", "decode", "epp").
+	LabelRole = "inferpilot.wutz.dev/role"
+	// LabelRevision records the revision hash on rollout deployments.
+	LabelRevision = "inferpilot.wutz.dev/revision"
+	// LabelIsolate disables external inference traffic when declared on Pods.
+	LabelIsolate = "inferpilot.wutz.dev/isolated"
+)
+
+// ObjectRef identifies a namespaced Kubernetes object.
+type ObjectRef struct {
+	// Namespace defaults to the referencing resource's namespace when omitted.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+	// Name of the target resource.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+}
+
+// ModelRef locates model weights via ModelDock ModelArtifact/ModelCache or a direct PVC.
+type ModelRef struct {
+	// Namespace containing the ModelArtifact or PVC. Defaults to the InferenceService namespace.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+	// Name of the ModelDock ModelArtifact resource (when ModelDock is installed).
+	// +optional
+	Name string `json:"name,omitempty"`
+	// PVCName mounts an existing PVC directly without requiring ModelDock CRDs.
+	// +optional
+	PVCName string `json:"pvcName,omitempty"`
+	// SubPath specifies a directory inside the resolved CAS/PVC volume.
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+	// MountPath overrides the default /models mount path inside engine containers.
+	// +optional
+	MountPath string `json:"mountPath,omitempty"`
+}
+
+// WorkerResources declares the per-worker compute, GPU, RDMA, and /dev/shm shape.
+type WorkerResources struct {
+	// +optional
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=0
+	GPUs int32 `json:"gpus,omitempty"`
+	// +optional
+	GPUModel string `json:"gpuModel,omitempty"`
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	RDMAHCA int32 `json:"rdmaHCA,omitempty"`
+	// +optional
+	// +kubebuilder:default="8"
+	CPU string `json:"cpu,omitempty"`
+	// +optional
+	// +kubebuilder:default="32Gi"
+	Memory string `json:"memory,omitempty"`
+	// ShmRatio sets /dev/shm size relative to Memory (default "0.5").
+	// +optional
+	ShmRatio string `json:"shmRatio,omitempty"`
+}
+
+// BillingSegment tracks active replica intervals for dedicated tenant pools.
+type BillingSegment struct {
+	ReplicaCount        int32        `json:"replicaCount"`
+	PricePerReplicaHour string       `json:"pricePerReplicaHour,omitempty"`
+	StartTime           metav1.Time  `json:"startTime"`
+	EndTime             *metav1.Time `json:"endTime,omitempty"`
+}

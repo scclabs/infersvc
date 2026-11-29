@@ -7,7 +7,7 @@ InferPilot 以 CNCF **`llm-d`（Gateway API Inference Extension）** 与 **Envoy
 1. **租户自选模型部署与训推/强化学习（RL）闭环联动**：租户无需理解 `InferencePool`、`EPP`、`LeaderWorkerSet` 或 PD 分离细节，即可一键将 `ModelDock` 中的基座或微调产物部署为**独占推理池**或挂载至**共享基座动态 Multi-LoRA 池**；同时提供面向强化学习（GRPO / PPO / Agentic RL）在线采样的 **RDMA/NIXL 秒级权重热同步与 KV Cache 原子刷新通道**。
 2. **平台公共 MaaS 模型服务与按用户 Token 精准计量限速**：通过与 `llm-d` 共用单层 Envoy 数据面的统一北向网关，对外提供兼容 OpenAI 规范的模型服务，支持用户级 **RPM / TPM / 最大并发流双阶段限速**、优先级映射（联动 `llm-d` EPP 公平队列）、流式 `include_usage` 强制注入与**客户端中途断流兜底计费**。
 
-> 状态：**M0 架构规划与 CRD 规范设计阶段**（当前仓库仅包含架构设计与接口契约文档，尚未进入编码阶段）。
+> 状态：**M1 核心 Operator 实现阶段**（已实现 `inferpilot.wutz.dev/v1alpha1` 五大 CRD、Topology/llm-d/Gateway 编译器 `pkg/inferpack`、五大控制器、envtest 集成测试与 Helm Chart `charts/inferpilot`）。
 
 ## 核心架构
 
@@ -60,14 +60,35 @@ InferPilot 以 CNCF **`llm-d`（Gateway API Inference Extension）** 与 **Envoy
 - [北向网关、Token 精准计量与限速架构](docs/gateway-metering-and-ratelimit.md) — 双阶段 TPM/RPM 限速算法、流式断流补偿计费、多维账单拆分与多租户安全红线
 - [演进路线图](docs/roadmap.md) — M0–M4 里程碑划分与端到端性能/计费验收标准
 
-## 规划交付物（后续编码阶段）
+## 快速开始与开发验证
 
-项目进入编码阶段后，将采用 Kubebuilder v4 构建并发布以下多架构组件与 Chart：
+```bash
+# 生成 CRD / RBAC / DeepCopy 并同步 Helm CRD
+make manifests generate
 
-- `ghcr.io/wutz/inferpilot` — Kubernetes Operator 控制器管理器、拓扑编译器与 Admission Webhook
-- `ghcr.io/wutz/inferpilot-meter` — Envoy 流式访问日志 / `ext-proc` 计量采集与 Redis TPM 异步扣减守护组件
-- `ghcr.io/wutz/inferpilot-rl-coord` — 面向 RL 在线采样的 Drain/WeightSync/KVCacheFlush 协调器组件
-- `oci://ghcr.io/wutz/charts/inferpilot` — 部署 Helm Chart
+# 代码规范检查、Helm Chart 校验与单元测试（含 envtest）
+make lint test helm-lint
+
+# 渲染 Helm manifests
+make helm-template >/dev/null
+```
+
+通过 Helm 安装 Operator 与全部 5 个 CRD：
+
+```bash
+helm upgrade --install inferpilot charts/inferpilot \
+  --namespace inferpilot-system \
+  --create-namespace
+```
+
+## 交付物与发布
+
+项目采用 Kubebuilder v4 构建并规划/提供以下多架构组件与 Chart：
+
+- `ghcr.io/wutz/inferpilot` — Kubernetes Operator 控制器管理器、拓扑编译器与 Helm 部署镜像
+- `charts/inferpilot`（`oci://ghcr.io/wutz/charts/inferpilot`）— 包含 5 个 CRD（`InferenceService`、`LoRABinding`、`RolloutChannel`、`ModelRoute`、`TokenRateLimitPolicy`）的 Helm Chart
+- `ghcr.io/wutz/inferpilot-meter`（规划中，M2+）— Envoy 流式访问日志 / `ext-proc` 计量采集与 Redis TPM 异步扣减守护组件
+- `ghcr.io/wutz/inferpilot-rl-coord`（规划中，M3+）— 面向 RL 在线采样的 Drain/WeightSync/KVCacheFlush 协调器组件
 
 ## 许可
 

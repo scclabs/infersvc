@@ -1,0 +1,15 @@
+apiVersion: v2
+name: inferpilot
+description: Kubernetes operator for distributed LLM inference, llm-d topology orchestration, Multi-LoRA serving, and MaaS routing/rate limiting
+home: https://github.com/wutz/inferpilot
+sources:
+  - https://github.com/wutz/inferpilot
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - kubernetes
+  - operator
+  - llm-d
+  - inference
+  - vllm
