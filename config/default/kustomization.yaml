@@ -1,0 +1,7 @@
+namespace: inferpilot-system
+namePrefix: inferpilot-
+
+resources:
+- ../crd
+- ../rbac
+- ../manager

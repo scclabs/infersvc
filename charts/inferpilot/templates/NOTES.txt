@@ -1,0 +1,6 @@
+inferpilot {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+
+Check the operator deployment and inference resources:
+
+  kubectl -n {{ .Release.Namespace }} get deployment {{ include "inferpilot.fullname" . }}
+  kubectl get inferenceservices.inferpilot.wutz.dev,lorabindings.inferpilot.wutz.dev,rolloutchannels.inferpilot.wutz.dev,modelroutes.inferpilot.wutz.dev,tokenratelimitpolicies.inferpilot.wutz.dev -A

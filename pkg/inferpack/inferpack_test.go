@@ -1,0 +1,209 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package inferpack
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	v1 "github.com/wutz/inferpilot/api/v1alpha1"
+)
+
+func baseService() *v1.InferenceService {
+	minRep := int32(1)
+	return &v1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen3-32b",
+			Namespace: "infer-shared",
+			Labels: map[string]string{
+				v1.LabelWorkspaceName: "platform",
+			},
+		},
+		Spec: v1.InferenceServiceSpec{
+			DesiredState:        v1.DesiredStateRunning,
+			PoolMode:            v1.PoolModeSharedMultiLoRA,
+			BillingMode:         v1.BillingModeOnDemand,
+			PricePerReplicaHour: "16.00",
+			InstanceType:        "gpu.h800.2x",
+			QueueName:           "infer-queue",
+			ModelRef: v1.ModelRef{
+				PVCName:   "model-cache-pvc",
+				SubPath:   "sha256/abc",
+				MountPath: "/models",
+			},
+			Engine: v1.InferEngineSpec{
+				Type:                 v1.EngineVLLM,
+				Image:                "vllm/vllm-openai:v0.8.5",
+				MaxModelLen:          32768,
+				GPUMemoryUtilization: "0.90",
+			},
+			Topology: v1.InferTopologySpec{
+				Mode:               v1.TopologyAuto,
+				TensorParallelSize: 2,
+				ResourcesPerWorker: v1.WorkerResources{
+					GPUs:     2,
+					GPUModel: "H800-80G",
+					CPU:      "16",
+					Memory:   "64Gi",
+					ShmRatio: "0.5",
+				},
+			},
+			RoutingAndCache: v1.RoutingAndCacheSpec{
+				KVCacheRoutingMode:     v1.KVCacheRoutingPreciseEvents,
+				EnforceTenantCacheSalt: true,
+				CPUOffloadGiB:          32,
+				TargetTTFTMilliseconds: 800,
+				TargetTPOTMilliseconds: 40,
+			},
+			MultiLoRA: &v1.MultiLoRASpec{
+				Enabled:                  true,
+				MaxActiveLoRAsPerReplica: 16,
+				MaxCPULoRAsPerReplica:    64,
+				MaxLoRARank:              64,
+			},
+			Autoscaling: &v1.AutoscalingSpec{
+				MinReplicas:                    &minRep,
+				MaxReplicas:                    8,
+				ScaleUpQueueDepthThreshold:     12,
+				ScaleUpKVCacheThresholdPercent: 82,
+				StabilizationWindowSeconds:     180,
+			},
+		},
+	}
+}
+
+func TestSingleNodeCanaryAndLLMD(t *testing.T) {
+	svc := baseService()
+	minRep := int32(2)
+	svc.Spec.Autoscaling.MinReplicas = &minRep
+	svc.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 25}
+
+	if got := EffectiveTopology(svc.Spec.Topology); got != v1.TopologySingleNode {
+		t.Fatalf("EffectiveTopology = %q, want SingleNode", got)
+	}
+	deps := RenderDeployments(svc, ModelMountSpec{
+		PVCName:   "model-cache-pvc",
+		SubPath:   "sha256/abc",
+		MountPath: "/models",
+	})
+	if len(deps) != 2 {
+		t.Fatalf("deployments = %d, want 2 (primary + canary)", len(deps))
+	}
+	primary := deps[0]
+	if *primary.Spec.Replicas != 2 || *deps[1].Spec.Replicas != 1 {
+		t.Fatalf("replicas = %d / %d, want 2 / 1", *primary.Spec.Replicas, *deps[1].Spec.Replicas)
+	}
+	c := primary.Spec.Template.Spec.Containers[0]
+	for _, want := range []string{"--enable-lora", "--max-lora-rank=64", `--kv-events-config={"enable_kv_cache_events":true}`, "--cpu-offload-gb=32"} {
+		if !slices.Contains(c.Args, want) {
+			t.Errorf("args %v miss %q", c.Args, want)
+		}
+	}
+	if primary.Labels[v1.LabelInstanceType] != "gpu.h800.2x" || primary.Labels[v1.LabelQueueName] != "infer-queue" {
+		t.Errorf("labels = %+v", primary.Labels)
+	}
+	pool := RenderInferencePool(svc)
+	if pool.GetName() != "ipool-qwen3-32b" || EPPServiceEndpoint(svc) != "qwen3-32b-epp.infer-shared.svc:9002" {
+		t.Errorf("unexpected llmd objects: %s / %s", pool.GetName(), EPPServiceEndpoint(svc))
+	}
+}
+
+func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
+	svc := baseService()
+	svc.Spec.Topology.TensorParallelSize = 4
+	svc.Spec.Topology.PipelineParallelSize = 2
+	svc.Spec.Topology.ResourcesPerWorker.GPUs = 4
+	if got := EffectiveTopology(svc.Spec.Topology); got != v1.TopologyMultiNode {
+		t.Fatalf("EffectiveTopology = %q, want MultiNode", got)
+	}
+	lws := RenderLeaderWorkerSet(svc, ModelMountSpec{})
+	if lws.GetKind() != "LeaderWorkerSet" {
+		t.Fatalf("kind = %q", lws.GetKind())
+	}
+
+	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
+	svc.Spec.Topology.KVTransferBackend = "nixl-rdma"
+	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
+		Replicas: 4, TensorParallelSize: 2,
+		ResourcesPerWorker: v1.WorkerResources{GPUs: 2, RDMAHCA: 1, CPU: "16", Memory: "64Gi"},
+	}
+	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
+		Replicas: 2, TensorParallelSize: 4,
+		ResourcesPerWorker: v1.WorkerResources{GPUs: 4, RDMAHCA: 1, CPU: "32", Memory: "128Gi"},
+	}
+	disagg := RenderDeployments(svc, ModelMountSpec{})
+	if len(disagg) != 2 || disagg[0].Name != "qwen3-32b-prefill" || disagg[1].Name != "qwen3-32b-decode" {
+		t.Fatalf("unexpected disaggregated deployments: %+v", disagg)
+	}
+	if !disagg[0].Spec.Template.Spec.HostNetwork {
+		t.Error("expected HostNetwork enabled on RDMA prefill deployment")
+	}
+}
+
+func TestAutoscalingCronSegmentsAndGateway(t *testing.T) {
+	svc := baseService()
+	nightMin := int32(0)
+	svc.Spec.Autoscaling.CronSchedules = []v1.InferCronSchedule{{
+		Name: "night-scale-zero", StartHourUTC: 22, EndHourUTC: 6, MinReplicas: &nightMin,
+	}}
+	so := RenderScaledObject(svc, svc.Name, time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC))
+	if so == nil || so.Object["spec"].(map[string]any)["minReplicaCount"] != int64(0) {
+		t.Fatalf("expected minReplicaCount=0 in wrap-around night window: %+v", so)
+	}
+
+	now := metav1.Now()
+	segs := SyncBillingSegments(nil, 2, "16.00", now)
+	segs = SyncBillingSegments(segs, 4, "16.00", metav1.NewTime(now.Add(time.Minute)))
+	segs = SyncBillingSegments(segs, 0, "16.00", metav1.NewTime(now.Add(2*time.Minute)))
+	if len(segs) != 2 || segs[0].EndTime == nil || segs[1].EndTime == nil {
+		t.Fatalf("unexpected billing segments: %+v", segs)
+	}
+
+	route := RenderHTTPRoute(&v1.ModelRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "qwen", Namespace: "infer-public"},
+		Spec: v1.ModelRouteSpec{
+			ModelName: "Qwen/Qwen3-32B",
+			Backends: []v1.RouteBackend{
+				{ServiceRef: v1.ObjectRef{Name: "prod-v1"}, Weight: 90},
+				{ServiceRef: v1.ObjectRef{Name: "canary-v2"}, Weight: 10},
+			},
+			FallbackServiceRef: &v1.ObjectRef{Name: "backup"},
+		},
+	})
+	if route.GetKind() != "HTTPRoute" || route.GetName() != "mroute-qwen" {
+		t.Fatalf("unexpected HTTPRoute: %s/%s", route.GetKind(), route.GetName())
+	}
+
+	cm, err := RenderRateLimitConfigMap(&v1.TokenRateLimitPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "maas-limits", Namespace: "infer-public"},
+		Spec: v1.TokenRateLimitPolicySpec{
+			TargetGatewayRef: v1.ObjectRef{Name: "inferpilot-ai-gateway"},
+			DefaultTier:      "free",
+			Tiers: []v1.RateLimitTier{{
+				Name: "free", EPPPriorityLevel: 10, FairnessWeight: 1,
+				LimitsPerUser: v1.UserRateLimits{RequestsPerMinute: 15, TokensPerMinute: 20000},
+			}},
+		},
+	})
+	if err != nil || !strings.Contains(cm.Data["policy.json"], `"tokensPerMinute": 20000`) {
+		t.Fatalf("RateLimitConfigMap err=%v data=%+v", err, cm)
+	}
+}
