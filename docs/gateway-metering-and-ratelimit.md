@@ -65,7 +65,7 @@ InferSvc 采用 **“并发流硬门禁 + 预估输入软校验 + 真实消耗�
 
 InferSvc 在 `infersvc-meter` 组件中实现双轨保障：
 1. **引擎侧断流上报 + 网关侧实时累加双重兜底**：网关在内存中为每条活跃流维护轻量级增量文本收集器（上限截断保护内存）与 UTF-8 码点计数器；一旦检测到下游 TCP RST/FIN 早于 `usage` 帧到达，立即使用模型对应的分词词表（如 `Qwen`/`TikToken` 高速 Rust/Go 绑定）计算已生成文本的精确 Token 数。
-2. **一请求一唯一单号（Idempotency Key）**：每条进入网关的请求由网关分配全局唯一 `request_id`（UUIDv7，天然按时间有序），下游消费链路（Kafka → ClickHouse / `kubemeter`）以 `(tenant_id, date, request_id)` 作为去重主键（ReplacingMergeTree），彻底消除消息重投导致的重复扣费。
+2. **一请求一唯一单号（Idempotency Key）**：每条进入网关的请求由网关分配全局唯一 `request_id`（UUIDv7，天然按时间有序），下游消费链路（Kafka → ClickHouse / `metering`）以 `(tenant_id, date, request_id)` 作为去重主键（ReplacingMergeTree），彻底消除消息重投导致的重复扣费。
 
 ### 3.2 标准计量事件 Schema（投递至 Kafka `infersvc.usage.v1`）
 

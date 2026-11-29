@@ -1,6 +1,6 @@
 apiVersion: v2
 name: infersvc
-description: Kubernetes operator for distributed LLM inference, llm-d topology orchestration, Multi-LoRA serving, and MaaS routing/rate limiting
+description: Kubernetes 分布式大模型推理与服务编排算子，支持 llm-d 拓扑编排、Multi-LoRA 热加载、灰度路由与 MaaS Token 限流
 home: https://github.com/scclabs/infersvc
 sources:
   - https://github.com/scclabs/infersvc
@@ -13,3 +13,5 @@ keywords:
   - llm-d
   - inference
   - vllm
+annotations:
+  org.opencontainers.image.source: https://github.com/scclabs/infersvc

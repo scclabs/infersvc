@@ -10,7 +10,7 @@
 - [x] 完成面向「租户自选部署 + 训推/RL 联动」与「公共 MaaS + 按用户 Token 计量限速」的双模融合拓扑设计
 - [x] 定义五大核心 CRD（`InferenceService`、`LoRABinding`、`RolloutChannel`、`ModelRoute`、`TokenRateLimitPolicy`）完整字段与状态机
 - [x] 制定双阶段 TPM 限速、流式断流兜底计费、租户 KV Cache Salt 隔离以及 RL 原子权重刷新栅栏协议
-- [ ] 完成与 `ModelHub`、`TrainJob`、`kubemeter` 的跨项目契约评审，冻结 `v1alpha1` API 定义
+- [ ] 完成与 `ModelHub`、`TrainJob`、`metering` 的跨项目契约评审，冻结 `v1alpha1` API 定义
 
 ---
 
