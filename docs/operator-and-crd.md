@@ -1,12 +1,12 @@
 # Operator 与 CRD 规范
 
-API Group：`inferpilot.wutz.dev/v1alpha1`（遵循 `*.wutz.dev` 家族统一约定，采用 Kubebuilder v4 脚手架标准设计）。
+API Group：`infer.scclabs.dev/v1alpha1`（遵循 `*.scclabs.dev` 家族统一约定，采用 Kubebuilder v4 脚手架标准设计）。
 
-InferPilot 引入五个职责边界正交的 CRD，分别覆盖**南向模型池编排、轻量 LoRA 热挂载、RL 在线权重同步、北向路由发布与用户 Token 计量限速**：
+InferSvc 引入五个职责边界正交的 CRD，分别覆盖**南向模型池编排、轻量 LoRA 热挂载、RL 在线权重同步、北向路由发布与用户 Token 计量限速**：
 
 1. **`InferenceService`**（简称 `isvc`）：声明一个推理模型池（支持平台公共池、共享 Multi-LoRA 基座池或租户独占池），自动编译为底层 `llm-d` `InferencePool` + `EPP` + `Deployment`/`LeaderWorkerSet`/PD 分离拓扑及 `KEDA` 弹性策略。
-2. **`LoRABinding`**（简称 `lora`）：声明将一个 `ModelDock` 中的 `LoRAAdapter` 动态热加载至运行中的共享基座 `InferenceService`，零新增 GPU 秒级上线。
-3. **`RolloutChannel`**（简称 `rchan`）：面向强化学习（GRPO / PPO）在线采样场景，绑定上游 `TrainPilot` Actor 任务与下游 `InferenceService` 采样池，管控原子权重热更新与 KV Cache 强制刷新。
+2. **`LoRABinding`**（简称 `lora`）：声明将一个 `ModelHub` 中的 `LoRAAdapter` 动态热加载至运行中的共享基座 `InferenceService`，零新增 GPU 秒级上线。
+3. **`RolloutChannel`**（简称 `rchan`）：面向强化学习（GRPO / PPO）在线采样场景，绑定上游 `TrainJob` Actor 任务与下游 `InferenceService` 采样池，管控原子权重热更新与 KV Cache 强制刷新。
 4. **`ModelRoute`**（简称 `mroute`）：声明对外暴露的逻辑模型名（如 `qwen3-32b` 或租户自定义端点）、金丝雀灰度切流比例及 Fallback 降级池。
 5. **`TokenRateLimitPolicy`**（简称 `trlp`）：声明面向平台公共 MaaS 或租户共享网关的用户级 RPM / TPM / 并发流限速、默认 `max_tokens` 约束及 EPP 调度优先级映射。
 
@@ -17,25 +17,25 @@ InferPilot 引入五个职责边界正交的 CRD，分别覆盖**南向模型池
 ### 1.1 示例清单（全功能字段展示）
 
 ```yaml
-apiVersion: inferpilot.wutz.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha1
 kind: InferenceService
 metadata:
   name: qwen3-32b-shared-base
   namespace: infer-shared
   labels:
-    workspace.wutz.dev/project: platform
+    workspace.scclabs.dev/project: platform
 spec:
   displayName: "Qwen3-32B 共享基座推理池 (支持动态 Multi-LoRA)"
   desiredState: Running                  # Running | Stopped (Stopped 时释放全部 GPU Pod，保留配置与历史计费段)
   poolMode: SharedMultiLoRA              # DedicatedTenant | PublicMaaS | SharedMultiLoRA | RLRollout
 
-  # 商业计费模式（租户独占模式 DedicatedTenant 下启用按实例段落计费，对齐 TrainPilot）
+  # 商业计费模式（租户独占模式 DedicatedTenant 下启用按实例段落计费，对齐 TrainJob）
   billingMode: OnDemand                  # OnDemand | Spot
   pricePerReplicaHour: "16.00"           # 每个推理副本组每小时单价 (CNY/小时)
 
-  # 模型来源：强绑定 ModelDock 中的 ModelArtifact（禁止裸写公网 HuggingFace ID）
+  # 模型来源：强绑定 ModelHub 中的 ModelArtifact（禁止裸写公网 HuggingFace ID）
   modelRef:
-    namespace: modeldock-public
+    namespace: modelhub-public
     name: qwen3-32b-instruct-bf16
 
   # 引擎与运行时配置
@@ -90,7 +90,7 @@ status:
   readyReplicas: 2
   desiredReplicas: 2
   activeLoRABindings: 14
-  segments:                              # 对齐 TrainPilot 的运行计费段落账本
+  segments:                              # 对齐 TrainJob 的运行计费段落账本
     - replicaCount: 2
       pricePerReplicaHour: "16.00"
       startTime: "2026-11-18T08:00:00Z"
@@ -132,21 +132,21 @@ status:
 
 ## 2. `LoRABinding` CRD 定义（租户微调极速上线）
 
-租户在自己的工作空间 Namespace（如 `forge-acme`）创建 `LoRABinding`，无需申请新 GPU 卡即可把 `TrainPilot` 微调导出的适配器挂载至平台共享基座池：
+租户在自己的工作空间 Namespace（如 `forge-acme`）创建 `LoRABinding`，无需申请新 GPU 卡即可把 `TrainJob` 微调导出的适配器挂载至平台共享基座池：
 
 ```yaml
-apiVersion: inferpilot.wutz.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha1
 kind: LoRABinding
 metadata:
   name: acme-finance-copilot-v1
   namespace: forge-acme
   labels:
-    workspace.wutz.dev/project: acme
+    workspace.scclabs.dev/project: acme
 spec:
   exposedModelName: "acme/finance-copilot:v1.2"  # 租户通过统一网关调用时填写的 model 字段值
   adapterArtifactRef:
     namespace: forge-acme
-    name: finance-qwen3-lora-r32-step1200        # 指向 ModelDock 中的 LoRAAdapter 制品
+    name: finance-qwen3-lora-r32-step1200        # 指向 ModelHub 中的 LoRAAdapter 制品
   targetBaseServiceRef:
     namespace: infer-shared
     name: qwen3-32b-shared-base                  # 指向开启了 SharedMultiLoRA 的基座池
@@ -168,13 +168,13 @@ status:
 专为 GRPO / PPO / 多轮 Agentic RL 在线训练设计，管理推理采样池与训练 Actor 之间的秒级权重同步栅栏：
 
 ```yaml
-apiVersion: inferpilot.wutz.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha1
 kind: RolloutChannel
 metadata:
   name: grpo-finance-rollout-chan
   namespace: forge-acme
 spec:
-  # 绑定的上游强化学习训练任务（TrainPilot）与下游专属推理池
+  # 绑定的上游强化学习训练任务（TrainJob）与下游专属推理池
   trainTaskRef:
     namespace: forge-acme
     name: grpo-finance-run04
@@ -200,7 +200,7 @@ status:
 ### 4.1 `ModelRoute`（多版本灰度切流与模型目录发布）
 
 ```yaml
-apiVersion: inferpilot.wutz.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha1
 kind: ModelRoute
 metadata:
   name: public-qwen3-32b
@@ -226,14 +226,14 @@ spec:
 ### 4.2 `TokenRateLimitPolicy`（按每个用户/等级 Token 限速与优先级控制）
 
 ```yaml
-apiVersion: inferpilot.wutz.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha1
 kind: TokenRateLimitPolicy
 metadata:
   name: global-maas-tier-policy
   namespace: infer-public
 spec:
   targetGatewayRef:
-    name: inferpilot-ai-gateway
+    name: infersvc-ai-gateway
   defaultTier: free
   enforceStreamIncludeUsage: true        # 强制改写流式请求注入 include_usage=true
   enableAbortedStreamFallbackMetering: true # 开启客户端中途断流网关侧 Chunk 补偿计费

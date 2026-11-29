@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/wutz/inferpilot
+  repository: ghcr.io/scclabs/infersvc
   tag: ""
   pullPolicy: IfNotPresent
 

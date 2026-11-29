@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: rolloutchannels.inferpilot.wutz.dev
+  name: rolloutchannels.infer.scclabs.dev
 spec:
-  group: inferpilot.wutz.dev
+  group: infer.scclabs.dev
   names:
     kind: RolloutChannel
     listKind: RolloutChannelList

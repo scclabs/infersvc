@@ -34,8 +34,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	v1 "github.com/wutz/inferpilot/api/v1alpha1"
-	"github.com/wutz/inferpilot/pkg/inferpack"
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
 // InferenceServiceReconciler compiles InferenceService objects into workloads, llm-d objects, and autoscalers.
@@ -46,9 +46,9 @@ type InferenceServiceReconciler struct {
 	Now       func() time.Time
 }
 
-// +kubebuilder:rbac:groups=inferpilot.wutz.dev,resources=inferenceservices;lorabindings;rolloutchannels;modelroutes;tokenratelimitpolicies,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=inferpilot.wutz.dev,resources=inferenceservices/status;lorabindings/status;rolloutchannels/status;modelroutes/status;tokenratelimitpolicies/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=inferpilot.wutz.dev,resources=inferenceservices/finalizers;lorabindings/finalizers;rolloutchannels/finalizers;modelroutes/finalizers;tokenratelimitpolicies/finalizers,verbs=update
+// +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;lorabindings;rolloutchannels;modelroutes;tokenratelimitpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices/status;lorabindings/status;rolloutchannels/status;modelroutes/status;tokenratelimitpolicies/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices/finalizers;lorabindings/finalizers;rolloutchannels/finalizers;modelroutes/finalizers;tokenratelimitpolicies/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods;persistentvolumeclaims,verbs=get;list;watch
@@ -57,7 +57,7 @@ type InferenceServiceReconciler struct {
 // +kubebuilder:rbac:groups=inference.networking.k8s.io,resources=inferencepools,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=keda.sh,resources=scaledobjects,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=modeldock.wutz.dev,resources=modelartifacts;modelcaches,verbs=get;list;watch
+// +kubebuilder:rbac:groups=modelhub.scclabs.dev,resources=modelartifacts;modelcaches,verbs=get;list;watch
 
 func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -312,7 +312,7 @@ func (r *InferenceServiceReconciler) resolveModelMount(
 	})
 	err := reader.Get(ctx, types.NamespacedName{Namespace: refNS, Name: svc.Spec.ModelRef.Name}, art)
 	if isCRDNotInstalled(err) {
-		return mount, true, "ModelDock CRD absent or artifact external; proceeding with direct configuration", nil
+		return mount, true, "ModelHub CRD absent or artifact external; proceeding with direct configuration", nil
 	}
 	if err != nil {
 		return mount, false, err.Error(), err

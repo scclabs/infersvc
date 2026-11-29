@@ -3,55 +3,55 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.16.0
-domain: wutz.dev
+domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
-projectName: inferpilot
-repo: github.com/wutz/inferpilot
+projectName: infersvc
+repo: github.com/scclabs/infersvc
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: inferpilot
+  domain: scclabs.dev
+  group: infer
   kind: InferenceService
-  path: github.com/wutz/inferpilot/api/v1alpha1
+  path: github.com/scclabs/infersvc/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: inferpilot
+  domain: scclabs.dev
+  group: infer
   kind: LoRABinding
-  path: github.com/wutz/inferpilot/api/v1alpha1
+  path: github.com/scclabs/infersvc/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: inferpilot
+  domain: scclabs.dev
+  group: infer
   kind: RolloutChannel
-  path: github.com/wutz/inferpilot/api/v1alpha1
+  path: github.com/scclabs/infersvc/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: inferpilot
+  domain: scclabs.dev
+  group: infer
   kind: ModelRoute
-  path: github.com/wutz/inferpilot/api/v1alpha1
+  path: github.com/scclabs/infersvc/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: inferpilot
+  domain: scclabs.dev
+  group: infer
   kind: TokenRateLimitPolicy
-  path: github.com/wutz/inferpilot/api/v1alpha1
+  path: github.com/scclabs/infersvc/api/v1alpha1
   version: v1alpha1
 version: "3"

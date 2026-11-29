@@ -2,16 +2,16 @@
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: inferenceservices.inferpilot.wutz.dev
+  name: inferenceservices.infer.scclabs.dev
   labels:
-    {{- include "inferpilot.labels" . | nindent 4 }}
+    {{- include "infersvc.labels" . | nindent 4 }}
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
     {{- if .Values.crds.keep }}
     helm.sh/resource-policy: keep
     {{- end }}
 spec:
-  group: inferpilot.wutz.dev
+  group: infer.scclabs.dev
   names:
     kind: InferenceService
     listKind: InferenceServiceList
@@ -360,7 +360,7 @@ spec:
               instanceType:
                 type: string
               modelRef:
-                description: ModelRef locates model weights via ModelDock ModelArtifact/ModelCache
+                description: ModelRef locates model weights via ModelHub ModelArtifact/ModelCache
                   or a direct PVC.
                 properties:
                   mountPath:
@@ -368,8 +368,8 @@ spec:
                       inside engine containers.
                     type: string
                   name:
-                    description: Name of the ModelDock ModelArtifact resource (when
-                      ModelDock is installed).
+                    description: Name of the ModelHub ModelArtifact resource (when
+                      ModelHub is installed).
                     type: string
                   namespace:
                     description: Namespace containing the ModelArtifact or PVC. Defaults
@@ -377,7 +377,7 @@ spec:
                     type: string
                   pvcName:
                     description: PVCName mounts an existing PVC directly without requiring
-                      ModelDock CRDs.
+                      ModelHub CRDs.
                     type: string
                   subPath:
                     description: SubPath specifies a directory inside the resolved
@@ -761,16 +761,16 @@ spec:
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: lorabindings.inferpilot.wutz.dev
+  name: lorabindings.infer.scclabs.dev
   labels:
-    {{- include "inferpilot.labels" . | nindent 4 }}
+    {{- include "infersvc.labels" . | nindent 4 }}
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
     {{- if .Values.crds.keep }}
     helm.sh/resource-policy: keep
     {{- end }}
 spec:
-  group: inferpilot.wutz.dev
+  group: infer.scclabs.dev
   names:
     kind: LoRABinding
     listKind: LoRABindingList
@@ -940,16 +940,16 @@ spec:
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: modelroutes.inferpilot.wutz.dev
+  name: modelroutes.infer.scclabs.dev
   labels:
-    {{- include "inferpilot.labels" . | nindent 4 }}
+    {{- include "infersvc.labels" . | nindent 4 }}
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
     {{- if .Values.crds.keep }}
     helm.sh/resource-policy: keep
     {{- end }}
 spec:
-  group: inferpilot.wutz.dev
+  group: infer.scclabs.dev
   names:
     kind: ModelRoute
     listKind: ModelRouteList
@@ -1159,16 +1159,16 @@ spec:
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: rolloutchannels.inferpilot.wutz.dev
+  name: rolloutchannels.infer.scclabs.dev
   labels:
-    {{- include "inferpilot.labels" . | nindent 4 }}
+    {{- include "infersvc.labels" . | nindent 4 }}
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
     {{- if .Values.crds.keep }}
     helm.sh/resource-policy: keep
     {{- end }}
 spec:
-  group: inferpilot.wutz.dev
+  group: infer.scclabs.dev
   names:
     kind: RolloutChannel
     listKind: RolloutChannelList
@@ -1361,16 +1361,16 @@ spec:
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: tokenratelimitpolicies.inferpilot.wutz.dev
+  name: tokenratelimitpolicies.infer.scclabs.dev
   labels:
-    {{- include "inferpilot.labels" . | nindent 4 }}
+    {{- include "infersvc.labels" . | nindent 4 }}
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
     {{- if .Values.crds.keep }}
     helm.sh/resource-policy: keep
     {{- end }}
 spec:
-  group: inferpilot.wutz.dev
+  group: infer.scclabs.dev
   names:
     kind: TokenRateLimitPolicy
     listKind: TokenRateLimitPolicyList

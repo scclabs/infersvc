@@ -30,7 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
-	v1 "github.com/wutz/inferpilot/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
 // RolloutChannelReconciler coordinates RL actor-to-inference rollout weight barriers.

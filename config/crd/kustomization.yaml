@@ -1,10 +1,10 @@
 # This yaml file is used to manage CRDs via kustomize.
 resources:
-- bases/inferpilot.wutz.dev_inferenceservices.yaml
-- bases/inferpilot.wutz.dev_lorabindings.yaml
-- bases/inferpilot.wutz.dev_rolloutchannels.yaml
-- bases/inferpilot.wutz.dev_modelroutes.yaml
-- bases/inferpilot.wutz.dev_tokenratelimitpolicies.yaml
+- bases/infer.scclabs.dev_inferenceservices.yaml
+- bases/infer.scclabs.dev_lorabindings.yaml
+- bases/infer.scclabs.dev_rolloutchannels.yaml
+- bases/infer.scclabs.dev_modelroutes.yaml
+- bases/infer.scclabs.dev_tokenratelimitpolicies.yaml
 
 configurations:
 - kustomizeconfig.yaml

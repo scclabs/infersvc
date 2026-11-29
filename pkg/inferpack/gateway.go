@@ -25,7 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/wutz/inferpilot/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
 // HTTPRouteName returns the deterministic Gateway API HTTPRoute name for a ModelRoute.
@@ -35,7 +35,7 @@ func HTTPRouteName(routeName string) string {
 
 // RenderHTTPRoute compiles a ModelRoute into a Gateway API v1 HTTPRoute unstructured object.
 func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
-	gwName := "inferpilot-ai-gateway"
+	gwName := "infersvc-ai-gateway"
 	gwNS := route.Namespace
 	if route.Spec.GatewayRef != nil && route.Spec.GatewayRef.Name != "" {
 		gwName = route.Spec.GatewayRef.Name
@@ -76,8 +76,8 @@ func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
 		HTTPRouteName(route.Name),
 		route.Namespace,
 		map[string]any{
-			v1.LabelManagedBy:                 v1.ManagedBy,
-			"inferpilot.wutz.dev/model-route": route.Name,
+			v1.LabelManagedBy:               v1.ManagedBy,
+			"infer.scclabs.dev/model-route": route.Name,
 		},
 		map[string]any{
 			"parentRefs": []any{map[string]any{
@@ -88,7 +88,7 @@ func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
 				"matches": []any{map[string]any{
 					"path": map[string]any{fieldType: "PathPrefix", "value": "/v1"},
 					"headers": []any{map[string]any{
-						fieldName: "x-inferpilot-model",
+						fieldName: "x-infersvc-model",
 						"value":   route.Spec.ModelName,
 					}},
 				}},

@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: inferenceservices.inferpilot.wutz.dev
+  name: inferenceservices.infer.scclabs.dev
 spec:
-  group: inferpilot.wutz.dev
+  group: infer.scclabs.dev
   names:
     kind: InferenceService
     listKind: InferenceServiceList
@@ -355,7 +355,7 @@ spec:
               instanceType:
                 type: string
               modelRef:
-                description: ModelRef locates model weights via ModelDock ModelArtifact/ModelCache
+                description: ModelRef locates model weights via ModelHub ModelArtifact/ModelCache
                   or a direct PVC.
                 properties:
                   mountPath:
@@ -363,8 +363,8 @@ spec:
                       inside engine containers.
                     type: string
                   name:
-                    description: Name of the ModelDock ModelArtifact resource (when
-                      ModelDock is installed).
+                    description: Name of the ModelHub ModelArtifact resource (when
+                      ModelHub is installed).
                     type: string
                   namespace:
                     description: Namespace containing the ModelArtifact or PVC. Defaults
@@ -372,7 +372,7 @@ spec:
                     type: string
                   pvcName:
                     description: PVCName mounts an existing PVC directly without requiring
-                      ModelDock CRDs.
+                      ModelHub CRDs.
                     type: string
                   subPath:
                     description: SubPath specifies a directory inside the resolved

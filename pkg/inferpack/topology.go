@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package inferpack compiles InferPilot CRDs into Kubernetes Deployments,
+// Package inferpack compiles InferSvc CRDs into Kubernetes Deployments,
 // Services, LeaderWorkerSets, llm-d InferencePools/EPP, KEDA ScaledObjects,
 // Gateway HTTPRoutes, and TokenRateLimitPolicy ConfigMaps without performing I/O.
 package inferpack
@@ -35,7 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	v1 "github.com/wutz/inferpilot/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
 const (
@@ -465,11 +465,11 @@ func BuildWorkerPodTemplate(
 	}
 }
 
-// WorkloadLabels merges propagated workspace/Kueue labels with InferPilot ownership labels.
+// WorkloadLabels merges propagated workspace/Kueue labels with InferSvc ownership labels.
 func WorkloadLabels(svc *v1.InferenceService, role string) map[string]string {
 	out := map[string]string{}
 	for k, v := range svc.Labels {
-		if strings.HasPrefix(k, "workspace.wutz.dev/") || strings.HasPrefix(k, "kueue.x-k8s.io/") {
+		if strings.HasPrefix(k, "workspace.scclabs.dev/") || strings.HasPrefix(k, "kueue.x-k8s.io/") {
 			out[k] = v
 		}
 	}

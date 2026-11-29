@@ -1,4 +1,4 @@
-module github.com/wutz/inferpilot
+module github.com/scclabs/infersvc
 
 go 1.26.0
 
