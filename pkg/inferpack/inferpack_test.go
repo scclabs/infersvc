@@ -24,7 +24,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/wutz/inferpilot/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
 func baseService() *v1.InferenceService {
@@ -195,7 +195,7 @@ func TestAutoscalingCronSegmentsAndGateway(t *testing.T) {
 	cm, err := RenderRateLimitConfigMap(&v1.TokenRateLimitPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "maas-limits", Namespace: "infer-public"},
 		Spec: v1.TokenRateLimitPolicySpec{
-			TargetGatewayRef: v1.ObjectRef{Name: "inferpilot-ai-gateway"},
+			TargetGatewayRef: v1.ObjectRef{Name: "infersvc-ai-gateway"},
 			DefaultTier:      "free",
 			Tiers: []v1.RateLimitTier{{
 				Name: "free", EPPPriorityLevel: 10, FairnessWeight: 1,

@@ -4,27 +4,24 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: modelroutes.inferpilot.wutz.dev
+  name: tokenratelimitpolicies.infer.scclabs.dev
 spec:
-  group: inferpilot.wutz.dev
+  group: infer.scclabs.dev
   names:
-    kind: ModelRoute
-    listKind: ModelRouteList
-    plural: modelroutes
+    kind: TokenRateLimitPolicy
+    listKind: TokenRateLimitPolicyList
+    plural: tokenratelimitpolicies
     shortNames:
-    - mroute
-    singular: modelroute
+    - trlp
+    singular: tokenratelimitpolicy
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
     - jsonPath: .status.phase
       name: Phase
       type: string
-    - jsonPath: .spec.modelName
-      name: Model
-      type: string
-    - jsonPath: .spec.visibility
-      name: Visibility
+    - jsonPath: .spec.defaultTier
+      name: DefaultTier
       type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
@@ -32,8 +29,8 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: ModelRoute exposes logical models over Gateway API HTTPRoutes
-          with weighted canary backends.
+        description: TokenRateLimitPolicy configures per-user RPM/TPM quotas and EPP
+          priority tiers.
         properties:
           apiVersion:
             description: |-
@@ -53,92 +50,75 @@ spec:
           metadata:
             type: object
           spec:
-            description: ModelRouteSpec exposes a logical model name over Gateway
-              API HTTPRoute + weighted pools.
+            description: TokenRateLimitPolicySpec defines MaaS RPM/TPM limits and
+              EPP priority mappings.
             properties:
-              backends:
+              defaultTier:
+                default: free
+                type: string
+              enableAbortedStreamFallbackMetering:
+                default: true
+                type: boolean
+              enforceStreamIncludeUsage:
+                default: true
+                type: boolean
+              targetGatewayRef:
+                description: ObjectRef identifies a namespaced Kubernetes object.
+                properties:
+                  name:
+                    description: Name of the target resource.
+                    minLength: 1
+                    type: string
+                  namespace:
+                    description: Namespace defaults to the referencing resource's
+                      namespace when omitted.
+                    type: string
+                required:
+                - name
+                type: object
+              tiers:
                 items:
-                  description: RouteBackend assigns traffic weight to a target InferenceService.
+                  description: RateLimitTier defines one named subscription tier and
+                    its EPP scheduling priority.
                   properties:
-                    serviceRef:
-                      description: ObjectRef identifies a namespaced Kubernetes object.
-                      properties:
-                        name:
-                          description: Name of the target resource.
-                          minLength: 1
-                          type: string
-                        namespace:
-                          description: Namespace defaults to the referencing resource's
-                            namespace when omitted.
-                          type: string
-                      required:
-                      - name
-                      type: object
-                    weight:
+                    eppPriorityLevel:
                       format: int32
-                      maximum: 1000
-                      minimum: 0
                       type: integer
+                    fairnessWeight:
+                      format: int32
+                      type: integer
+                    limitsPerUser:
+                      description: UserRateLimits configures per-user RPM, TPM, concurrent
+                        stream, and max_tokens caps.
+                      properties:
+                        maxConcurrentStreams:
+                          format: int32
+                          type: integer
+                        maxOutputTokensPerRequest:
+                          format: int32
+                          type: integer
+                        requestsPerMinute:
+                          format: int32
+                          type: integer
+                        tokensPerMinute:
+                          format: int64
+                          type: integer
+                      type: object
+                    name:
+                      type: string
                   required:
-                  - serviceRef
-                  - weight
+                  - limitsPerUser
+                  - name
                   type: object
                 minItems: 1
                 type: array
-              fallbackServiceRef:
-                description: ObjectRef identifies a namespaced Kubernetes object.
-                properties:
-                  name:
-                    description: Name of the target resource.
-                    minLength: 1
-                    type: string
-                  namespace:
-                    description: Namespace defaults to the referencing resource's
-                      namespace when omitted.
-                    type: string
-                required:
-                - name
-                type: object
-              gatewayRef:
-                description: ObjectRef identifies a namespaced Kubernetes object.
-                properties:
-                  name:
-                    description: Name of the target resource.
-                    minLength: 1
-                    type: string
-                  namespace:
-                    description: Namespace defaults to the referencing resource's
-                      namespace when omitted.
-                    type: string
-                required:
-                - name
-                type: object
-              modelName:
-                minLength: 1
-                type: string
-              pricing:
-                description: ModelPricingSpec holds per-million token pricing metadata
-                  published for billing.
-                properties:
-                  cachedInputPricePerMillion:
-                    type: string
-                  inputPricePerMillion:
-                    type: string
-                  outputPricePerMillion:
-                    type: string
-                type: object
-              visibility:
-                default: TenantPrivate
-                enum:
-                - Public
-                - TenantPrivate
-                type: string
             required:
-            - backends
-            - modelName
+            - targetGatewayRef
+            - tiers
             type: object
           status:
-            description: ModelRouteStatus reports HTTPRoute sync status.
+            description: TokenRateLimitPolicyStatus reports ConfigMap materialization
+              and validation state.
             properties:
               conditions:
                 items:
@@ -196,7 +176,7 @@ spec:
                   - type
                   type: object
                 type: array
-              httpRouteName:
+              configMapName:
                 type: string
               message:
                 type: string
@@ -204,7 +184,7 @@ spec:
                 format: int64
                 type: integer
               phase:
-                description: ModelRoutePhase summarizes gateway route readiness.
+                description: RateLimitPolicyPhase tracks policy compilation status.
                 type: string
             type: object
         type: object

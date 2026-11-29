@@ -1,10 +1,10 @@
 {{/* Expand the name of the chart. */}}
-{{- define "inferpilot.name" -}}
+{{- define "infersvc.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/* Fully qualified app name, unique per release. */}}
-{{- define "inferpilot.fullname" -}}
+{{- define "infersvc.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
@@ -17,23 +17,23 @@
 {{- end }}
 {{- end }}
 
-{{- define "inferpilot.labels" -}}
+{{- define "infersvc.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-app.kubernetes.io/name: {{ include "inferpilot.name" . }}
+app.kubernetes.io/name: {{ include "infersvc.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
-{{- define "inferpilot.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "inferpilot.name" . }}
+{{- define "infersvc.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "infersvc.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 control-plane: controller-manager
 {{- end }}
 
-{{- define "inferpilot.serviceAccountName" -}}
+{{- define "infersvc.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create }}
-{{- default (include "inferpilot.fullname" .) .Values.serviceAccount.name }}
+{{- default (include "infersvc.fullname" .) .Values.serviceAccount.name }}
 {{- else }}
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}

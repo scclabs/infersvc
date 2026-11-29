@@ -22,7 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/wutz/inferpilot/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
 const maxBillingSegments = 64
@@ -31,7 +31,7 @@ func coreCPU() corev1.ResourceName {
 	return corev1.ResourceCPU
 }
 
-// SyncBillingSegments maintains an append-only billing interval ledger matching TrainPilot semantics.
+// SyncBillingSegments maintains an append-only billing interval ledger matching TrainJob semantics.
 func SyncBillingSegments(
 	existing []v1.BillingSegment,
 	activeReplicas int32,

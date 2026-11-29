@@ -28,9 +28,9 @@ import (
 )
 
 const (
-	fieldOwner          = "inferpilot"
+	fieldOwner          = "infersvc"
 	condReady           = "Ready"
-	modelDockAPIGroup   = "modeldock.wutz.dev"
+	modelDockAPIGroup   = "modelhub.scclabs.dev"
 	modelDockAPIVersion = "v1alpha1"
 )
 

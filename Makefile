@@ -70,9 +70,9 @@ uninstall: manifests kustomize ## Uninstall CRDs from the cluster.
 	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" delete --ignore-not-found=true -f -; else echo "No CRDs to delete; skipping."; fi
 
 HELM ?= helm
-CHART_DIR ?= charts/inferpilot
+CHART_DIR ?= charts/infersvc
 CHART_VERSION ?= 0.1.0
-CHART_REPO ?= oci://ghcr.io/wutz/charts
+CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.
@@ -80,12 +80,16 @@ helm-lint: ## Lint the Helm chart.
 
 .PHONY: helm-template
 helm-template: ## Render the Helm chart with default values.
-	$(HELM) template inferpilot $(CHART_DIR) --namespace inferpilot-system
+	$(HELM) template infersvc $(CHART_DIR) --namespace infersvc-system
 
 .PHONY: helm-package
 helm-package: ## Package the Helm chart into dist/.
 	mkdir -p dist
 	$(HELM) package $(CHART_DIR) --version $(CHART_VERSION) --app-version $(CHART_VERSION) --destination dist
+
+.PHONY: helm-push
+helm-push: helm-package ## Push the packaged Helm chart to OCI registry.
+	$(HELM) push dist/infersvc-$(CHART_VERSION).tgz $(CHART_REPO)
 
 LOCALBIN ?= $(shell pwd)/bin
 $(LOCALBIN):

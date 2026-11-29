@@ -4,36 +4,36 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: lorabindings.inferpilot.wutz.dev
+  name: modelroutes.infer.scclabs.dev
 spec:
-  group: inferpilot.wutz.dev
+  group: infer.scclabs.dev
   names:
-    kind: LoRABinding
-    listKind: LoRABindingList
-    plural: lorabindings
+    kind: ModelRoute
+    listKind: ModelRouteList
+    plural: modelroutes
     shortNames:
-    - lora
-    singular: lorabinding
+    - mroute
+    singular: modelroute
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
     - jsonPath: .status.phase
       name: Phase
       type: string
-    - jsonPath: .spec.exposedModelName
+    - jsonPath: .spec.modelName
       name: Model
       type: string
-    - jsonPath: .status.registeredInEPP
-      name: Registered
-      type: boolean
+    - jsonPath: .spec.visibility
+      name: Visibility
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: LoRABinding attaches a tenant LoRA adapter dynamically onto a
-          shared base pool.
+        description: ModelRoute exposes logical models over Gateway API HTTPRoutes
+          with weighted canary backends.
         properties:
           apiVersion:
             description: |-
@@ -53,10 +53,39 @@ spec:
           metadata:
             type: object
           spec:
-            description: LoRABindingSpec binds a LoRA adapter ModelArtifact onto a
-              SharedMultiLoRA base InferenceService.
+            description: ModelRouteSpec exposes a logical model name over Gateway
+              API HTTPRoute + weighted pools.
             properties:
-              adapterArtifactRef:
+              backends:
+                items:
+                  description: RouteBackend assigns traffic weight to a target InferenceService.
+                  properties:
+                    serviceRef:
+                      description: ObjectRef identifies a namespaced Kubernetes object.
+                      properties:
+                        name:
+                          description: Name of the target resource.
+                          minLength: 1
+                          type: string
+                        namespace:
+                          description: Namespace defaults to the referencing resource's
+                            namespace when omitted.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    weight:
+                      format: int32
+                      maximum: 1000
+                      minimum: 0
+                      type: integer
+                  required:
+                  - serviceRef
+                  - weight
+                  type: object
+                minItems: 1
+                type: array
+              fallbackServiceRef:
                 description: ObjectRef identifies a namespaced Kubernetes object.
                 properties:
                   name:
@@ -70,31 +99,46 @@ spec:
                 required:
                 - name
                 type: object
-              exposedModelName:
+              gatewayRef:
+                description: ObjectRef identifies a namespaced Kubernetes object.
+                properties:
+                  name:
+                    description: Name of the target resource.
+                    minLength: 1
+                    type: string
+                  namespace:
+                    description: Namespace defaults to the referencing resource's
+                      namespace when omitted.
+                    type: string
+                required:
+                - name
+                type: object
+              modelName:
                 minLength: 1
                 type: string
-              targetBaseServiceRef:
-                description: ObjectRef identifies a namespaced Kubernetes object.
+              pricing:
+                description: ModelPricingSpec holds per-million token pricing metadata
+                  published for billing.
                 properties:
-                  name:
-                    description: Name of the target resource.
-                    minLength: 1
+                  cachedInputPricePerMillion:
                     type: string
-                  namespace:
-                    description: Namespace defaults to the referencing resource's
-                      namespace when omitted.
+                  inputPricePerMillion:
                     type: string
-                required:
-                - name
+                  outputPricePerMillion:
+                    type: string
                 type: object
+              visibility:
+                default: TenantPrivate
+                enum:
+                - Public
+                - TenantPrivate
+                type: string
             required:
-            - adapterArtifactRef
-            - exposedModelName
-            - targetBaseServiceRef
+            - backends
+            - modelName
             type: object
           status:
-            description: LoRABindingStatus reports validation, loaded replica count,
-              and EPP registration.
+            description: ModelRouteStatus reports HTTPRoute sync status.
             properties:
               conditions:
                 items:
@@ -152,20 +196,16 @@ spec:
                   - type
                   type: object
                 type: array
-              loadedReplicas:
-                format: int32
-                type: integer
+              httpRouteName:
+                type: string
               message:
                 type: string
               observedGeneration:
                 format: int64
                 type: integer
               phase:
-                description: LoRABindingPhase summarizes dynamic LoRA adapter attachment
-                  state.
+                description: ModelRoutePhase summarizes gateway route readiness.
                 type: string
-              registeredInEPP:
-                type: boolean
             type: object
         type: object
     served: true

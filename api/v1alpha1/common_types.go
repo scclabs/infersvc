@@ -22,25 +22,25 @@ import (
 
 const (
 	// LabelWorkspaceName identifies the Workspace v2 name on a Namespace or CR.
-	LabelWorkspaceName = "workspace.wutz.dev/name"
+	LabelWorkspaceName = "workspace.scclabs.dev/name"
 	// LabelWorkspaceProject is the legacy tenant project label kept for compatibility.
-	LabelWorkspaceProject = "workspace.wutz.dev/project"
+	LabelWorkspaceProject = "workspace.scclabs.dev/project"
 	// LabelInstanceType stamps the requested Workspace InstanceType onto Pods.
-	LabelInstanceType = "workspace.wutz.dev/instance-type"
+	LabelInstanceType = "workspace.scclabs.dev/instance-type"
 	// LabelQueueName is the standard Kueue LocalQueue label.
 	LabelQueueName = "kueue.x-k8s.io/queue-name"
-	// LabelManagedBy identifies Kubernetes objects managed by InferPilot.
+	// LabelManagedBy identifies Kubernetes objects managed by InferSvc.
 	LabelManagedBy = "app.kubernetes.io/managed-by"
-	// ManagedBy is the LabelManagedBy value written by InferPilot controllers.
-	ManagedBy = "inferpilot"
+	// ManagedBy is the LabelManagedBy value written by InferSvc controllers.
+	ManagedBy = "infersvc"
 	// LabelService links workloads, Services, and EPP objects back to their InferenceService.
-	LabelService = "inferpilot.wutz.dev/service"
+	LabelService = "infer.scclabs.dev/service"
 	// LabelRole identifies the serving role ("serving", "canary", "prefill", "decode", "epp").
-	LabelRole = "inferpilot.wutz.dev/role"
+	LabelRole = "infer.scclabs.dev/role"
 	// LabelRevision records the revision hash on rollout deployments.
-	LabelRevision = "inferpilot.wutz.dev/revision"
+	LabelRevision = "infer.scclabs.dev/revision"
 	// LabelIsolate disables external inference traffic when declared on Pods.
-	LabelIsolate = "inferpilot.wutz.dev/isolated"
+	LabelIsolate = "infer.scclabs.dev/isolated"
 )
 
 // ObjectRef identifies a namespaced Kubernetes object.
@@ -53,15 +53,15 @@ type ObjectRef struct {
 	Name string `json:"name"`
 }
 
-// ModelRef locates model weights via ModelDock ModelArtifact/ModelCache or a direct PVC.
+// ModelRef locates model weights via ModelHub ModelArtifact/ModelCache or a direct PVC.
 type ModelRef struct {
 	// Namespace containing the ModelArtifact or PVC. Defaults to the InferenceService namespace.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
-	// Name of the ModelDock ModelArtifact resource (when ModelDock is installed).
+	// Name of the ModelHub ModelArtifact resource (when ModelHub is installed).
 	// +optional
 	Name string `json:"name,omitempty"`
-	// PVCName mounts an existing PVC directly without requiring ModelDock CRDs.
+	// PVCName mounts an existing PVC directly without requiring ModelHub CRDs.
 	// +optional
 	PVCName string `json:"pvcName,omitempty"`
 	// SubPath specifies a directory inside the resolved CAS/PVC volume.

@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package v1alpha1 contains API Schema definitions for the inferpilot.wutz.dev v1alpha1 API group.
+// Package v1alpha1 contains API Schema definitions for the infer.scclabs.dev v1alpha1 API group.
 // +kubebuilder:object:generate=true
-// +groupName=inferpilot.wutz.dev
+// +groupName=infer.scclabs.dev
 package v1alpha1
 
 import (
@@ -27,7 +27,7 @@ import (
 
 var (
 	// SchemeGroupVersion is group version used to register these objects.
-	SchemeGroupVersion = schema.GroupVersion{Group: "inferpilot.wutz.dev", Version: "v1alpha1"}
+	SchemeGroupVersion = schema.GroupVersion{Group: "infer.scclabs.dev", Version: "v1alpha1"}
 
 	// GroupVersion is an alias for SchemeGroupVersion.
 	GroupVersion = SchemeGroupVersion

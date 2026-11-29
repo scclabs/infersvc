@@ -2,11 +2,11 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ printf "%s-manager" (include "inferpilot.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-manager" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
-    {{- include "inferpilot.labels" . | nindent 4 }}
+    {{- include "infersvc.labels" . | nindent 4 }}
 rules:
-  - apiGroups: ["inferpilot.wutz.dev"]
+  - apiGroups: ["infer.scclabs.dev"]
     resources:
       - inferenceservices
       - lorabindings
@@ -14,7 +14,7 @@ rules:
       - modelroutes
       - tokenratelimitpolicies
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-  - apiGroups: ["inferpilot.wutz.dev"]
+  - apiGroups: ["infer.scclabs.dev"]
     resources:
       - inferenceservices/finalizers
       - lorabindings/finalizers
@@ -22,7 +22,7 @@ rules:
       - modelroutes/finalizers
       - tokenratelimitpolicies/finalizers
     verbs: ["update"]
-  - apiGroups: ["inferpilot.wutz.dev"]
+  - apiGroups: ["infer.scclabs.dev"]
     resources:
       - inferenceservices/status
       - lorabindings/status
@@ -54,32 +54,32 @@ rules:
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["httproutes"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-  - apiGroups: ["modeldock.wutz.dev"]
+  - apiGroups: ["modelhub.scclabs.dev"]
     resources: ["modelartifacts", "modelcaches"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ printf "%s-manager" (include "inferpilot.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-manager" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
-    {{- include "inferpilot.labels" . | nindent 4 }}
+    {{- include "infersvc.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ printf "%s-manager" (include "inferpilot.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-manager" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "inferpilot.serviceAccountName" . }}
+    name: {{ include "infersvc.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ printf "%s-leader-election" (include "inferpilot.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-leader-election" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "inferpilot.labels" . | nindent 4 }}
+    {{- include "infersvc.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
@@ -94,16 +94,16 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ printf "%s-leader-election" (include "inferpilot.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-leader-election" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "inferpilot.labels" . | nindent 4 }}
+    {{- include "infersvc.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ printf "%s-leader-election" (include "inferpilot.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-leader-election" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "inferpilot.serviceAccountName" . }}
+    name: {{ include "infersvc.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}

@@ -31,8 +31,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	v1 "github.com/wutz/inferpilot/api/v1alpha1"
-	"github.com/wutz/inferpilot/internal/controller"
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/controller"
 )
 
 var (
@@ -75,7 +75,7 @@ func main() {
 		},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "inferpilot.wutz.dev",
+		LeaderElectionID:       "infer.scclabs.dev",
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")

@@ -28,8 +28,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/wutz/inferpilot/api/v1alpha1"
-	"github.com/wutz/inferpilot/pkg/inferpack"
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 	testInterval    = 100 * time.Millisecond
 )
 
-var _ = Describe("InferPilot controllers", func() {
+var _ = Describe("InferSvc controllers", func() {
 	It("reconciles InferenceService deployments, EPP, HPA, canary, and stop", func() {
 		minRep := int32(2)
 		svc := &v1.InferenceService{
@@ -238,7 +238,7 @@ var _ = Describe("InferPilot controllers", func() {
 		policy := &v1.TokenRateLimitPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "maas-tiers", Namespace: "default"},
 			Spec: v1.TokenRateLimitPolicySpec{
-				TargetGatewayRef: v1.ObjectRef{Name: "inferpilot-ai-gateway"},
+				TargetGatewayRef: v1.ObjectRef{Name: "infersvc-ai-gateway"},
 				DefaultTier:      "free",
 				Tiers: []v1.RateLimitTier{
 					{
@@ -267,7 +267,7 @@ var _ = Describe("InferPilot controllers", func() {
 		invalidPolicy := &v1.TokenRateLimitPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "maas-bad", Namespace: "default"},
 			Spec: v1.TokenRateLimitPolicySpec{
-				TargetGatewayRef: v1.ObjectRef{Name: "inferpilot-ai-gateway"},
+				TargetGatewayRef: v1.ObjectRef{Name: "infersvc-ai-gateway"},
 				DefaultTier:      "enterprise",
 				Tiers: []v1.RateLimitTier{
 					{Name: "free", LimitsPerUser: v1.UserRateLimits{RequestsPerMinute: 10}},

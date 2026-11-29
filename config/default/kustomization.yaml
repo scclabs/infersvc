@@ -1,5 +1,5 @@
-namespace: inferpilot-system
-namePrefix: inferpilot-
+namespace: infersvc-system
+namePrefix: infersvc-
 
 resources:
 - ../crd
