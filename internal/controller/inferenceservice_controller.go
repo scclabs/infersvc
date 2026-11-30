@@ -357,10 +357,15 @@ func (r *InferenceServiceReconciler) resolveModelMount(
 			}
 			mount.BoundCache = c.GetName()
 			phase, _, _ := unstructured.NestedString(c.Object, "status", "phase")
-			pvcName, _, _ := unstructured.NestedString(c.Object, "status", "mountSpec", "pvcName")
+			claimName, _, _ := unstructured.NestedString(c.Object, "status", "mountSpec", "claimName")
 			subPath, _, _ := unstructured.NestedString(c.Object, "status", "mountSpec", "subPath")
-			if phase == condReady && pvcName != "" {
-				mount.PVCName = pvcName
+			if claimName == "" {
+				// A cache on a shared filesystem names its PVC in the spec
+				// until the mount spec is rendered.
+				claimName, _, _ = unstructured.NestedString(c.Object, "spec", "sharedFilesystem", "pvcName")
+			}
+			if phase == condReady && claimName != "" {
+				mount.PVCName = claimName
 				mount.SubPath = subPath
 				return mount, true, "Bound ready ModelCache " + c.GetName(), nil
 			}
