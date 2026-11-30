@@ -354,6 +354,33 @@ spec:
                 type: array
               instanceType:
                 type: string
+              loras:
+                description: LoRAs declares LoRABinding companions managed with this
+                  service.
+                items:
+                  description: InferLoRASpec declares one LoRABinding companion managed
+                    with this service.
+                  properties:
+                    artifactName:
+                      minLength: 1
+                      type: string
+                    artifactNamespace:
+                      description: ArtifactNamespace defaults to the InferenceService
+                        namespace.
+                      type: string
+                    exposedModelName:
+                      minLength: 1
+                      type: string
+                    name:
+                      description: |-
+                        Name identifies the binding in companion names; it defaults to
+                        exposedModelName, then artifactName.
+                      type: string
+                  required:
+                  - artifactName
+                  - exposedModelName
+                  type: object
+                type: array
               modelRef:
                 description: ModelRef locates model weights via ModelHub ModelArtifact/ModelCache
                   or a direct PVC.
@@ -407,6 +434,46 @@ spec:
                 type: string
               queueName:
                 type: string
+              rateLimit:
+                description: |-
+                  RateLimit optionally projects a TokenRateLimitPolicy companion for the
+                  gateway that fronts this service.
+                properties:
+                  defaultTier:
+                    default: default
+                    type: string
+                  enabled:
+                    default: true
+                    type: boolean
+                  maxConcurrentStreams:
+                    format: int32
+                    type: integer
+                  maxOutputTokensPerRequest:
+                    format: int32
+                    type: integer
+                  requestsPerMinute:
+                    format: int32
+                    type: integer
+                  targetGatewayRef:
+                    description: |-
+                      TargetGatewayRef defaults to spec.routing.gatewayRef, then to the
+                      platform default gateway in this namespace.
+                    properties:
+                      name:
+                        description: Name of the target resource.
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: Namespace defaults to the referencing resource's
+                          namespace when omitted.
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  tokensPerMinute:
+                    format: int64
+                    type: integer
+                type: object
               rollout:
                 description: RolloutSpec configures staged deployment updates or canary
                   splits.
@@ -432,6 +499,50 @@ spec:
                     - RollingUpdate
                     - Canary
                     - ManualBatch
+                    type: string
+                type: object
+              routing:
+                description: |-
+                  Routing optionally projects a ModelRoute companion that publishes this
+                  service as a logical model.
+                properties:
+                  enabled:
+                    default: true
+                    type: boolean
+                  gatewayRef:
+                    description: GatewayRef defaults to the platform default gateway
+                      in this namespace.
+                    properties:
+                      name:
+                        description: Name of the target resource.
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: Namespace defaults to the referencing resource's
+                          namespace when omitted.
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  modelName:
+                    description: ModelName defaults to the InferenceService name.
+                    type: string
+                  pricing:
+                    description: ModelPricingSpec holds per-million token pricing
+                      metadata published for billing.
+                    properties:
+                      cachedInputPricePerMillion:
+                        type: string
+                      inputPricePerMillion:
+                        type: string
+                      outputPricePerMillion:
+                        type: string
+                    type: object
+                  visibility:
+                    default: TenantPrivate
+                    enum:
+                    - Public
+                    - TenantPrivate
                     type: string
                 type: object
               routingAndCache:

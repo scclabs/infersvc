@@ -35,6 +35,9 @@ const (
 	ManagedBy = "infersvc"
 	// LabelService links workloads, Services, and EPP objects back to their InferenceService.
 	LabelService = "infer.scclabs.dev/service"
+	// LabelCompanion marks a ModelRoute, TokenRateLimitPolicy, or LoRABinding
+	// projected from an InferenceService; the value is the companion kind.
+	LabelCompanion = "infer.scclabs.dev/companion"
 	// LabelRole identifies the serving role ("serving", "canary", "prefill", "decode", "epp").
 	LabelRole = "infer.scclabs.dev/role"
 	// LabelRevision records the revision hash on rollout deployments.

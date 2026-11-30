@@ -74,6 +74,23 @@ spec:
     maxCPULoRAsPerReplica: 64            # 主机内存二级热备槽位数
     maxLoRARank: 64                      # 准入期 Webhook 拦截超过此 Rank 的 LoRABinding
 
+  # 可选：由算子代管北向伴生资源（推荐，替代平台侧多资源拆解）
+  routing:
+    modelName: Qwen/Qwen3-32B            # 缺省使用 InferenceService 名称
+    visibility: Public                   # Public | TenantPrivate
+    gatewayRef:
+      name: infersvc-ai-gateway
+      namespace: infer-system
+  rateLimit:
+    defaultTier: pro
+    requestsPerMinute: 300
+    tokensPerMinute: 300000
+    maxConcurrentStreams: 16
+  loras:
+    - name: qwen3-finance                # 缺省依次回退到 exposedModelName / artifactName
+      artifactName: finance-adapter
+      exposedModelName: qwen3-32b-finance
+
   # 基于 KEDA + EPP 饱和度指标的自动扩缩容
   autoscaling:
     minReplicas: 2                       # 支持设为 0（配合网关激活实现 Scale-to-Zero）
@@ -102,6 +119,10 @@ status:
     - type: InferencePoolReady
       status: "True"
       reason: EPPHealthy
+    - type: CompanionsReady
+      status: "True"
+      reason: CompanionsSynced
+      message: "Companions synced: qwen3-32b-shared-base, qwen3-32b-shared-base-ratelimit, qwen3-32b-shared-base-lora-qwen3-finance"
 ```
 
 ### 1.2 PD 分离模式（`topology.mode: Disaggregated`）扩展示例片段
@@ -222,6 +243,20 @@ spec:
   fallbackServiceRef:
     name: qwen3-32b-shared-backup        # 主池饱和熔断时的降级备用池
 ```
+
+### 4.1.1 由 `InferenceService` 代管伴生资源
+
+在 `InferenceService.spec` 中声明 `routing`、`rateLimit`、`loras` 后，本算子直接创建并持有对应伴生 CR，无需平台侧逐资源下发：
+
+| 声明字段 | 生成的伴生资源 | 命名规则 |
+| --- | --- | --- |
+| `spec.routing`（`enabled` 缺省为 `true`） | `ModelRoute` | `<InferenceService 名称>` |
+| `spec.rateLimit`（`enabled` 缺省为 `true`） | `TokenRateLimitPolicy` | `<InferenceService 名称>-ratelimit` |
+| `spec.loras[]` | 每个适配器一个 `LoRABinding` | `<InferenceService 名称>-lora-<name/exposedModelName/artifactName>` |
+
+- 三类伴生资源均带 `infer.scclabs.dev/companion=<Kind>` 与 `app.kubernetes.io/managed-by=infersvc` 标签，并以控制器 OwnerReference 随 `InferenceService` 级联回收。
+- 删除 `spec.routing`、显式设置 `enabled: false` 或缩减 `spec.loras` 时，本算子只删除自己控制的对象；用户手工创建的同名对象不受影响。
+- 升级自旧版平台投影：伴生对象原先带有非控制器的 OwnerReference 与 `kubeport.scclabs.dev/*` 标签，本算子会在首次调谐时接管所有权并清理旧标签/注解。接管期间请先停用平台侧旧投影器，避免二者互相覆盖。
 
 ### 4.2 `TokenRateLimitPolicy`（按每个用户/等级 Token 限速与优先级控制）
 

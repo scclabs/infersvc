@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -281,6 +282,124 @@ var _ = Describe("InferSvc controllers", func() {
 			var cur v1.TokenRateLimitPolicy
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: invalidPolicy.Name, Namespace: invalidPolicy.Namespace}, &cur)).To(Succeed())
 			g.Expect(cur.Status.Phase).To(Equal(v1.RateLimitPhaseInvalid))
+		}, testTimeout, testInterval).Should(Succeed())
+	})
+
+	It("projects ModelRoute, TokenRateLimitPolicy, and LoRABinding companions", func() {
+		const name = "maas-companions"
+		svc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: v1.InferenceServiceSpec{
+				Engine:    v1.InferEngineSpec{Image: testEngineImage},
+				Routing:   &v1.InferRoutingSpec{ModelName: "llama-maas"},
+				RateLimit: &v1.InferRateLimitSpec{RequestsPerMinute: 120},
+				LoRAs: []v1.InferLoRASpec{
+					{Name: "chat", ArtifactName: "chat-art", ExposedModelName: "chat-model"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
+
+		var route v1.ModelRoute
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &route)
+		}, testTimeout, testInterval).Should(Succeed())
+		Expect(route.Spec.ModelName).To(Equal("llama-maas"))
+		Expect(route.Spec.Backends).To(HaveLen(1))
+		Expect(metav1.IsControlledBy(&route, svc)).To(BeTrue())
+		Expect(route.Labels).To(HaveKeyWithValue(v1.LabelCompanion, "ModelRoute"))
+
+		var policy v1.TokenRateLimitPolicy
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: name + "-ratelimit", Namespace: "default"}, &policy)
+		}, testTimeout, testInterval).Should(Succeed())
+		Expect(policy.Spec.Tiers[0].LimitsPerUser.RequestsPerMinute).To(Equal(int32(120)))
+		Expect(metav1.IsControlledBy(&policy, svc)).To(BeTrue())
+
+		var binding v1.LoRABinding
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: name + "-lora-chat", Namespace: "default"}, &binding)
+		}, testTimeout, testInterval).Should(Succeed())
+		Expect(binding.Spec.ExposedModelName).To(Equal("chat-model"))
+		Expect(binding.Spec.AdapterArtifactRef.Name).To(Equal("chat-art"))
+		Expect(metav1.IsControlledBy(&binding, svc)).To(BeTrue())
+
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &cur)).To(Succeed())
+			g.Expect(cur.Status.Conditions).To(ContainElement(HaveField("Reason", "CompanionsSynced")))
+		}, testTimeout, testInterval).Should(Succeed())
+
+		// Dropping routing and adapters removes their companions but keeps the policy.
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &cur)).To(Succeed())
+			cur.Spec.Routing = nil
+			cur.Spec.LoRAs = nil
+			g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
+		}, testTimeout, testInterval).Should(Succeed())
+
+		Eventually(func() bool {
+			err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &v1.ModelRoute{})
+			return apierrors.IsNotFound(err)
+		}, testTimeout, testInterval).Should(BeTrue())
+		Eventually(func() bool {
+			err := k8sClient.Get(ctx, types.NamespacedName{Name: name + "-lora-chat", Namespace: "default"}, &v1.LoRABinding{})
+			return apierrors.IsNotFound(err)
+		}, testTimeout, testInterval).Should(BeTrue())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name + "-ratelimit", Namespace: "default"}, &policy)).To(Succeed())
+	})
+
+	It("adopts companions projected by the legacy gateway", func() {
+		const name = "legacy-companions"
+		svc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
+
+		legacy := &v1.ModelRoute{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					"kubeport.scclabs.dev/managed-by":  "kp-apiserver",
+					"kubeport.scclabs.dev/parent-name": name,
+				},
+				Annotations: map[string]string{"kubeport.scclabs.dev/parent-generation": "1"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: v1.GroupVersion.String(),
+					Kind:       "InferenceService",
+					Name:       name,
+					UID:        svc.UID,
+				}},
+			},
+			Spec: v1.ModelRouteSpec{
+				ModelName:  "legacy",
+				Visibility: v1.RouteVisibilityTenantPrivate,
+				Backends:   []v1.RouteBackend{{ServiceRef: v1.ObjectRef{Name: name}, Weight: 100}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, legacy)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, legacy) })
+
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &cur)).To(Succeed())
+			cur.Spec.Routing = &v1.InferRoutingSpec{ModelName: "adopted"}
+			g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
+		}, testTimeout, testInterval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			var cur v1.ModelRoute
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &cur)).To(Succeed())
+			g.Expect(metav1.IsControlledBy(&cur, svc)).To(BeTrue())
+			g.Expect(cur.OwnerReferences).To(HaveLen(1))
+			g.Expect(cur.Labels).NotTo(HaveKey("kubeport.scclabs.dev/parent-name"))
+			g.Expect(cur.Annotations).NotTo(HaveKey("kubeport.scclabs.dev/parent-generation"))
+			g.Expect(cur.Spec.ModelName).To(Equal("adopted"))
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 })
