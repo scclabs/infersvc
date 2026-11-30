@@ -264,6 +264,64 @@ type InferVolume struct {
 	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
+// InferRoutingSpec optionally projects a ModelRoute companion that exposes this
+// service as a logical model on the platform gateway. Setting the block without
+// enabled=false turns the projection on.
+type InferRoutingSpec struct {
+	// +kubebuilder:default=true
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+	// ModelName defaults to the InferenceService name.
+	// +optional
+	ModelName string `json:"modelName,omitempty"`
+	// +kubebuilder:default=TenantPrivate
+	// +optional
+	Visibility RouteVisibility `json:"visibility,omitempty"`
+	// GatewayRef defaults to the platform default gateway in this namespace.
+	// +optional
+	GatewayRef *ObjectRef `json:"gatewayRef,omitempty"`
+	// +optional
+	Pricing *ModelPricingSpec `json:"pricing,omitempty"`
+}
+
+// InferRateLimitSpec optionally projects a TokenRateLimitPolicy companion for
+// this service. Setting the block without enabled=false turns it on.
+type InferRateLimitSpec struct {
+	// +kubebuilder:default=true
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+	// +kubebuilder:default=default
+	// +optional
+	DefaultTier string `json:"defaultTier,omitempty"`
+	// TargetGatewayRef defaults to spec.routing.gatewayRef, then to the
+	// platform default gateway in this namespace.
+	// +optional
+	TargetGatewayRef *ObjectRef `json:"targetGatewayRef,omitempty"`
+	// +optional
+	RequestsPerMinute int32 `json:"requestsPerMinute,omitempty"`
+	// +optional
+	TokensPerMinute int64 `json:"tokensPerMinute,omitempty"`
+	// +optional
+	MaxConcurrentStreams int32 `json:"maxConcurrentStreams,omitempty"`
+	// +optional
+	MaxOutputTokensPerRequest int32 `json:"maxOutputTokensPerRequest,omitempty"`
+}
+
+// InferLoRASpec declares one LoRABinding companion managed with this service.
+type InferLoRASpec struct {
+	// Name identifies the binding in companion names; it defaults to
+	// exposedModelName, then artifactName.
+	// +optional
+	Name string `json:"name,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	ArtifactName string `json:"artifactName"`
+	// ArtifactNamespace defaults to the InferenceService namespace.
+	// +optional
+	ArtifactNamespace string `json:"artifactNamespace,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	ExposedModelName string `json:"exposedModelName"`
+}
+
 // InferenceServiceSpec defines the desired serving pool topology and policies.
 type InferenceServiceSpec struct {
 	// +optional
@@ -300,6 +358,17 @@ type InferenceServiceSpec struct {
 	ExtraPorts []InferPort `json:"extraPorts,omitempty"`
 	// +optional
 	Volumes []InferVolume `json:"volumes,omitempty"`
+	// Routing optionally projects a ModelRoute companion that publishes this
+	// service as a logical model.
+	// +optional
+	Routing *InferRoutingSpec `json:"routing,omitempty"`
+	// RateLimit optionally projects a TokenRateLimitPolicy companion for the
+	// gateway that fronts this service.
+	// +optional
+	RateLimit *InferRateLimitSpec `json:"rateLimit,omitempty"`
+	// LoRAs declares LoRABinding companions managed with this service.
+	// +optional
+	LoRAs []InferLoRASpec `json:"loras,omitempty"`
 }
 
 // InferenceServiceStatus reports observed compilation, llm-d endpoints, and billing segments.

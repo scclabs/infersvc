@@ -48,6 +48,7 @@ InferSvc 以 CNCF **`llm-d`（Gateway API Inference Extension）** 与 **Envoy A
 | 租户微调零边际成本上线 | `LoRABinding` 将租户 SFT/RL 产出的 LoRA 动态热加载至共享基座池，同步注册至 EPP LoRA-aware 路由器 | vLLM Dynamic LoRA API、`llm-d` EPP LoRA Scorer |
 | 强化学习在线采样联动 | `RolloutChannel` 编排「网关排空在途请求 → NCCL/RDMA/NIXL 覆写显存权重 → 强制清空 vLLM 与 EPP KV 索引 → 版本栅栏放行」 | `trainjob.scclabs.dev/v1alpha1` (`TrainTask`)、verl / OpenRLHF |
 | 多机 RoCE 网络与实例计费 | 多机全卡实例自动注入 `hostNetwork` + `rdma/hca`；租户独占实例支持 `OnDemand`/`Spot` 与 `status.segments[]` 按段落计费 | 对齐 `TrainJob` / `DevBox` 网络与 Money 计费段契约 |
+| 伴生资源同算子内聚 | `spec.routing` / `spec.rateLimit` / `spec.loras` 直接声明 `ModelRoute`、`TokenRateLimitPolicy` 与 `LoRABinding`，由算子创建、持有并回收，替代平台侧多资源拆解 | `infer.scclabs.dev/v1alpha1` 伴生 CR |
 | 用户级 Token 限速与防漏账 | Pre-check + Post-deduct 双阶段 TPM 令牌桶；强制注入 `include_usage` + 中途断流 Chunk 累计兜底账单；拆分命中缓存 Token | Envoy AI Gateway、Redis、Kafka / ClickHouse / `metering` |
 | SLO 感知弹性扩缩容 | 自动渲染 `KEDA ScaledObject`，采集 `llm-d` EPP 排队深度、KV Cache 使用率与 TTFT 饱和度驱动副本伸缩（支持缩容至 0） | KEDA、Prometheus |
 | 多租户 KV 侧信道防御 | 共享模型池自动按租户注入 Prefix Cache Namespace Salt，严防跨租户通过首字延迟（TTFT）探测私有 Prompt | vLLM Cache Salt、Kubernetes `NetworkPolicy` |

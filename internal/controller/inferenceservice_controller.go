@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -98,6 +99,15 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+
+	companions, err := r.reconcileCompanions(ctx, &svc)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+		Type: "CompanionsReady", Status: metav1.ConditionTrue, Reason: "CompanionsSynced",
+		Message: companionSummary(companions), ObservedGeneration: svc.Generation,
+	})
 
 	activeLoRAs, err := r.countActiveLoRAs(ctx, &svc)
 	if err != nil {
@@ -380,6 +390,17 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&v1.InferenceService{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
+		Owns(&v1.ModelRoute{}).
+		Owns(&v1.TokenRateLimitPolicy{}).
+		Owns(&v1.LoRABinding{}).
 		Named("inferenceservice").
 		Complete(r)
+}
+
+// companionSummary renders the applied companion names for the status condition.
+func companionSummary(names []string) string {
+	if len(names) == 0 {
+		return "No companions declared"
+	}
+	return "Companions synced: " + strings.Join(names, ", ")
 }

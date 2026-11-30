@@ -17,6 +17,7 @@ hack/sync-helm-crd.sh          make manifests 时自动同步 CRD 到 charts/inf
 
 - **严禁直接修改自动生成文件**：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`api/v1alpha1/zz_generated.*`。修改 `*_types.go` 或标记后执行 `make manifests generate`（自动同步 Chart CRD）。
 - **保持与上游协议契约一致**：多机拓扑编排对齐 `LeaderWorkerSet`（`leaderworkerset.x-k8s.io`），路由与推理扩展对齐 Kubernetes Gateway API / `llm-d` EPP / Envoy AI Gateway，计费字段对齐 `metering`（`metering.scclabs.dev`）。
+- **伴生资源归算子所有**：`InferenceService.spec.routing`/`rateLimit`/`loras` 声明的 `ModelRoute`、`TokenRateLimitPolicy`、`LoRABinding` 由本算子创建并以控制器 OwnerReference 持有；清理时只删除自己控制的对象，并保留旧版平台投影对象的接管与标签清理逻辑（见 `internal/controller/companions.go`）。
 - **遵循 Kubernetes 日志规范**：日志首字母大写、结尾不加句号、明确指明对象类型、键值对成对平衡。
 
 ## 常用校验命令
