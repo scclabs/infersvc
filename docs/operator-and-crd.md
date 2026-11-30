@@ -59,6 +59,17 @@ spec:
       memory: 160Gi
       shmRatio: "0.5"                    # 自动挂载 80Gi Memory emptyDir 到 /dev/shm
 
+  # 引用 Workspace 中集群级的 InstanceType 机型；与 resourcesPerWorker 二选一即可
+  instanceTypeRef: h800-2x
+
+  # 显式调度约束，与机型约束取并集（同名 nodeSelector key 以显式声明为准）
+  scheduling:
+    nodeSelector:
+      topology.kubernetes.io/zone: zone-a
+    tolerations:
+      - key: maintenance
+        operator: Exists
+
   # llm-d 智能路由与 KV Cache 策略
   routingAndCache:
     kvCacheRoutingMode: PreciseEvents    # Heuristic | PreciseEvents (开启 vLLM -> EPP ZMQ BlockStored 事件流)
@@ -104,6 +115,7 @@ status:
   boundModelCache: mcache-qwen3-32b-bf16
   inferencePoolName: ipool-qwen3-32b-shared-base
   eppServiceEndpoint: qwen3-32b-shared-base-epp.infer-shared.svc:9002
+  instanceType: h800-2x                  # 实际生效的机型（spec.instanceTypeRef 解析结果）
   readyReplicas: 2
   desiredReplicas: 2
   activeLoRABindings: 14
@@ -148,6 +160,24 @@ status:
         gpuModel: H800-80G
         rdmaHCA: 1
 ```
+
+### 1.3 机型引用（`spec.instanceTypeRef`）
+
+`spec.instanceTypeRef` 引用 Workspace Operator 管理的集群级 `InstanceType`（`workspace.scclabs.dev/v1alpha1`），让推理服务复用平台既有的机型目录，而不必在每个 `InferenceService` 中重复填写卡型与调度约束。
+
+| 机型字段 | 落地位置 | 冲突规则 |
+| --- | --- | --- |
+| `cpu` / `memory` / `gpu` / `gpuType` | `topology.resourcesPerWorker`（以及未显式声明 worker 的 prefill/decode 池） | 机型优先；显式声明了 worker 资源的池保持原样 |
+| `sharedMemory` | `resourcesPerWorker.shmRatio`（`sharedMemory / memory`，向下取整至两位小数） | 机型优先 |
+| `rdma` | `resourcesPerWorker.rdmaHCA: 1` 与 HostNetwork | 仅在未声明时补齐 |
+| `nodeSelector` | Pod `nodeSelector`（`gpuType` 另会写成 `nvidia.com/gpu.product`） | 取并集，显式 `spec.scheduling.nodeSelector` 同名 key 优先 |
+| `toleration` | Pod `tolerations` | 与 `spec.scheduling.tolerations` 合并去重，机型条目在前 |
+
+关键语义：
+
+- **仅内存展开**：控制器在 Reconcile 时把机型写入内存中的副本，不回写 `spec`。检出并审计的清单与用户提交的一致，机型变更在下次调谐时整体重算。
+- **状态可观测**：解析成功写入 `status.instanceType`；Worker Pod 带 `workspace.scclabs.dev/instance-type` 标签。
+- **失败降级**：引用的机型不存在（或 Workspace Operator 未安装）时不渲染任何工作负载，服务进入 `phase: Degraded`，并附 `InstanceTypeReady=False / InstanceTypeUnavailable` 条件，修正引用后自动恢复。
 
 ---
 

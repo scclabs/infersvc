@@ -341,6 +341,12 @@ type InferenceServiceSpec struct {
 	QueueName string `json:"queueName,omitempty"`
 	// +optional
 	InstanceType string `json:"instanceType,omitempty"`
+	// InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
+	// InstanceType flavor. When set, the flavor seeds
+	// topology.resourcesPerWorker (and each disaggregated pool that leaves them
+	// unset) and contributes its nodeSelector and toleration to scheduling.
+	// +optional
+	InstanceTypeRef string `json:"instanceTypeRef,omitempty"`
 	// +optional
 	ModelRef ModelRef        `json:"modelRef,omitempty"`
 	Engine   InferEngineSpec `json:"engine"`
@@ -369,6 +375,19 @@ type InferenceServiceSpec struct {
 	// LoRAs declares LoRABinding companions managed with this service.
 	// +optional
 	LoRAs []InferLoRASpec `json:"loras,omitempty"`
+	// Scheduling constrains where serving, prefill, and decode workers run.
+	// +optional
+	Scheduling InferSchedulingSpec `json:"scheduling,omitempty"`
+}
+
+// InferSchedulingSpec places workers on matching nodes. A configured
+// instanceTypeRef merges its flavor into these fields, with the explicit
+// entries winning on conflict.
+type InferSchedulingSpec struct {
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 }
 
 // InferenceServiceStatus reports observed compilation, llm-d endpoints, and billing segments.
@@ -377,6 +396,7 @@ type InferenceServiceStatus struct {
 	Message            string             `json:"message,omitempty"`
 	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
 	ActiveModelDigest  string             `json:"activeModelDigest,omitempty"`
+	InstanceType       string             `json:"instanceType,omitempty"`
 	BoundModelCache    string             `json:"boundModelCache,omitempty"`
 	InferencePoolName  string             `json:"inferencePoolName,omitempty"`
 	EPPServiceEndpoint string             `json:"eppServiceEndpoint,omitempty"`

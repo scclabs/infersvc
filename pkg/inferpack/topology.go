@@ -452,9 +452,8 @@ func BuildWorkerPodTemplate(
 		podSpec.HostNetwork = true
 		podSpec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
 	}
-	if res.GPUModel != "" {
-		podSpec.NodeSelector = map[string]string{"nvidia.com/gpu.product": res.GPUModel}
-	}
+	podSpec.NodeSelector = SchedulingSelector(svc, res)
+	podSpec.Tolerations = svc.Spec.Scheduling.Tolerations
 
 	return corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
@@ -475,6 +474,8 @@ func WorkloadLabels(svc *v1.InferenceService, role string) map[string]string {
 	}
 	if svc.Spec.InstanceType != "" {
 		out[v1.LabelInstanceType] = svc.Spec.InstanceType
+	} else if svc.Spec.InstanceTypeRef != "" {
+		out[v1.LabelInstanceType] = svc.Spec.InstanceTypeRef
 	}
 	if svc.Spec.QueueName != "" {
 		out[v1.LabelQueueName] = svc.Spec.QueueName
