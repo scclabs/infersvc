@@ -52,6 +52,7 @@ InferSvc 以 CNCF **`llm-d`（Gateway API Inference Extension）** 与 **Envoy A
 | 用户级 Token 限速与防漏账 | Pre-check + Post-deduct 双阶段 TPM 令牌桶；强制注入 `include_usage` + 中途断流 Chunk 累计兜底账单；拆分命中缓存 Token | Envoy AI Gateway、Redis、Kafka / ClickHouse / `metering` |
 | SLO 感知弹性扩缩容 | 自动渲染 `KEDA ScaledObject`，采集 `llm-d` EPP 排队深度、KV Cache 使用率与 TTFT 饱和度驱动副本伸缩（支持缩容至 0） | KEDA、Prometheus |
 | 多租户 KV 侧信道防御 | 共享模型池自动按租户注入 Prefix Cache Namespace Salt，严防跨租户通过首字延迟（TTFT）探测私有 Prompt | vLLM Cache Salt、Kubernetes `NetworkPolicy` |
+| 机型目录复用与调度约束 | `spec.instanceTypeRef` 引用 Workspace 的 cluster-scoped `InstanceType`，在内存中展开卡型、显存、`/dev/shm` 与 nodeSelector/tolerations，`status.instanceType` 回写生效机型 | `workspace.scclabs.dev/v1alpha1` (`InstanceType`) |
 
 ## 文档目录
 

@@ -19,6 +19,7 @@ hack/sync-helm-crd.sh          make manifests 时自动同步 CRD 到 charts/inf
 - **保持与上游协议契约一致**：多机拓扑编排对齐 `LeaderWorkerSet`（`leaderworkerset.x-k8s.io`），路由与推理扩展对齐 Kubernetes Gateway API / `llm-d` EPP / Envoy AI Gateway，计费字段对齐 `metering`（`metering.scclabs.dev`）。
 - **伴生资源归算子所有**：`InferenceService.spec.routing`/`rateLimit`/`loras` 声明的 `ModelRoute`、`TokenRateLimitPolicy`、`LoRABinding` 由本算子创建并以控制器 OwnerReference 持有；清理时只删除自己控制的对象，并保留旧版平台投影对象的接管与标签清理逻辑（见 `internal/controller/companions.go`）。
 - **遵循 Kubernetes 日志规范**：日志首字母大写、结尾不加句号、明确指明对象类型、键值对成对平衡。
+- **`instanceTypeRef` 只读集群级 flavor**：`InferenceService` 通过 `spec.instanceTypeRef` 读取 `workspace.scclabs.dev/v1alpha1` 的 cluster-scoped `InstanceType`，仅在内存中展开 worker resources/`spec.scheduling`/shmRatio 并以 `status.instanceType` 回写；不得改写用户 spec，缺失 flavor 或未安装 workspace API 时以 `InstanceTypeUnavailable` 降级且不渲染工作负载。新增调度或资源字段时必须同步 `pkg/inferpack/instancetype.go`。
 
 ## 常用校验命令
 

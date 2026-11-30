@@ -1,0 +1,154 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"fmt"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/pkg/inferpack"
+)
+
+// instanceTypeFixture is the cluster-scoped flavor the specs below reference.
+// Its shape deliberately differs from the CRD defaults so the assertions prove
+// the flavor wins.
+func instanceTypeFixture(name string, cpu, gpu int64) *unstructured.Unstructured {
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "workspace.scclabs.dev/v1alpha1",
+		"kind":       "InstanceType",
+		"metadata":   map[string]any{"name": name},
+		"spec": map[string]any{
+			"cpu":          cpu,
+			"memory":       "256Gi",
+			"gpu":          gpu,
+			"gpuType":      "h100",
+			"sharedMemory": "64Gi",
+			"nodeSelector": map[string]any{"scclabs.dev/pool": "bare-metal"},
+			"toleration": map[string]any{
+				"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule",
+			},
+		},
+	}}
+	obj.SetGroupVersionKind(inferpack.InstanceTypeGVK)
+	return obj
+}
+
+var instanceTypeCounter int
+
+var _ = Describe("InferenceService instanceTypeRef", func() {
+	var flavor *unstructured.Unstructured
+
+	BeforeEach(func() {
+		instanceTypeCounter++
+		flavor = instanceTypeFixture(fmt.Sprintf("flavor-%d-%d", GinkgoRandomSeed(), instanceTypeCounter), 32, 1)
+		Expect(k8sClient.Create(ctx, flavor)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, flavor) })
+	})
+
+	It("applies the flavor to workers and records it in status", func() {
+		svc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "flavored-svc", Namespace: "default"},
+			Spec: v1.InferenceServiceSpec{
+				Engine:          v1.InferEngineSpec{Image: testEngineImage},
+				InstanceTypeRef: flavor.GetName(),
+				Scheduling: v1.InferSchedulingSpec{
+					NodeSelector: map[string]string{"topology.kubernetes.io/zone": "z1"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
+
+		var dep appsv1.Deployment
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &dep)
+		}, testTimeout, testInterval).Should(Succeed())
+
+		container := dep.Spec.Template.Spec.Containers[0]
+		Expect(container.Resources.Requests.Cpu().String()).To(Equal("32"))
+		Expect(container.Resources.Requests.Memory().String()).To(Equal("256Gi"))
+		gpu := container.Resources.Requests[corev1.ResourceName("nvidia.com/gpu")]
+		Expect(gpu.Value()).To(Equal(int64(1)))
+
+		podSpec := dep.Spec.Template.Spec
+		Expect(podSpec.NodeSelector).To(HaveKeyWithValue("scclabs.dev/pool", "bare-metal"))
+		Expect(podSpec.NodeSelector).To(HaveKeyWithValue("topology.kubernetes.io/zone", "z1"))
+		Expect(podSpec.NodeSelector).To(HaveKeyWithValue("nvidia.com/gpu.product", "h100"))
+		Expect(podSpec.Tolerations).To(ContainElement(corev1.Toleration{
+			Key: "nvidia.com/gpu", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule,
+		}))
+		Expect(dep.Spec.Template.Labels).To(HaveKeyWithValue(v1.LabelInstanceType, flavor.GetName()))
+
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
+			g.Expect(cur.Status.InstanceType).To(Equal(flavor.GetName()))
+			g.Expect(cur.Spec.InstanceTypeRef).To(Equal(flavor.GetName()))
+			g.Expect(cur.Spec.Topology.ResourcesPerWorker.CPU).To(Equal("8"),
+				"the stored spec must keep the user's bytes, not the resolved flavor")
+			g.Expect(cur.Spec.Topology.ResourcesPerWorker.Memory).To(Equal("32Gi"))
+		}, testTimeout, testInterval).Should(Succeed())
+	})
+
+	It("degrades on a missing flavor and recovers when it appears", func() {
+		svc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "missing-flavor-svc", Namespace: "default"},
+			Spec: v1.InferenceServiceSpec{
+				Engine:          v1.InferEngineSpec{Image: testEngineImage},
+				InstanceTypeRef: flavor.GetName() + "-absent",
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
+
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
+			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseDegraded))
+			g.Expect(cur.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", "InstanceTypeReady"),
+				HaveField("Reason", "InstanceTypeUnavailable"),
+			)))
+		}, testTimeout, testInterval).Should(Succeed())
+
+		var dep appsv1.Deployment
+		err := k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &dep)
+		Expect(err).To(HaveOccurred(), "no worker deployment may be rendered without a resolved flavor")
+
+		By("recovering once the reference names an existing flavor")
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
+			cur.Spec.InstanceTypeRef = flavor.GetName()
+			g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
+		}, testTimeout, testInterval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &dep)).To(Succeed())
+			g.Expect(dep.Spec.Template.Spec.NodeSelector).To(HaveKeyWithValue("scclabs.dev/pool", "bare-metal"))
+		}, testTimeout, testInterval).Should(Succeed())
+	})
+})

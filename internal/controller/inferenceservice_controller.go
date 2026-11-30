@@ -33,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
@@ -59,6 +60,7 @@ type InferenceServiceReconciler struct {
 // +kubebuilder:rbac:groups=keda.sh,resources=scaledobjects,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=modelhub.scclabs.dev,resources=modelartifacts;modelcaches,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch
 
 func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -73,6 +75,17 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	origStatus := svc.Status.DeepCopy()
 	now := r.now()
+
+	// The flavor seeds the worker shape and scheduling in memory only, so an
+	// unresolvable reference degrades the service instead of rendering workers
+	// with default sizes that ignore the requested hardware.
+	if err := r.resolveInstanceType(ctx, &svc); err != nil {
+		r.markInstanceTypeFailed(&svc, err)
+		if !equalServiceStatus(origStatus, &svc.Status) {
+			return ctrl.Result{}, r.Status().Update(ctx, &svc)
+		}
+		return ctrl.Result{}, nil
+	}
 
 	mount, cacheReady, cacheMsg, err := r.resolveModelMount(ctx, &svc)
 	if err != nil {
@@ -386,15 +399,21 @@ func equalServiceStatus(a, b *v1.InferenceServiceStatus) bool {
 }
 
 func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	builder := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.InferenceService{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&v1.ModelRoute{}).
 		Owns(&v1.TokenRateLimitPolicy{}).
-		Owns(&v1.LoRABinding{}).
-		Named("inferenceservice").
-		Complete(r)
+		Owns(&v1.LoRABinding{})
+	// spec.instanceTypeRef is optional: watch flavors only when the workspace
+	// API is installed, because an informer for an absent CRD never syncs.
+	if _, err := mgr.GetRESTMapper().RESTMapping(inferpack.InstanceTypeGVK.GroupKind()); err == nil {
+		flavor := &unstructured.Unstructured{}
+		flavor.SetGroupVersionKind(inferpack.InstanceTypeGVK)
+		builder = builder.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.servicesForInstanceType))
+	}
+	return builder.Named("inferenceservice").Complete(r)
 }
 
 // companionSummary renders the applied companion names for the status condition.
