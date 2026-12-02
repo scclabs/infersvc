@@ -31,7 +31,7 @@ import (
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
-// +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha1-lorabinding,mutating=false,failurePolicy=fail,sideEffects=None,groups=infer.scclabs.dev,resources=lorabindings,verbs=create;update,versions=v1alpha1,name=vlorabinding.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha1-lorabinding,mutating=false,failurePolicy=ignore,sideEffects=None,groups=infer.scclabs.dev,resources=lorabindings,verbs=create;update,versions=v1alpha1,name=vlorabinding.kb.io,admissionReviewVersions=v1
 
 // LoRABindingValidator rejects, at admission time, a LoRABinding whose adapter
 // cannot run on its target base: the adapter rank exceeds maxLoRARank, or the

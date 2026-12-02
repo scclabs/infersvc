@@ -11,7 +11,7 @@ webhooks:
       name: webhook-service
       namespace: system
       path: /validate-infer-scclabs-dev-v1alpha1-lorabinding
-  failurePolicy: Fail
+  failurePolicy: Ignore
   name: vlorabinding.kb.io
   rules:
   - apiGroups:

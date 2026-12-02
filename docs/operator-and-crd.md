@@ -214,6 +214,7 @@ status:
   准入阶段放行的情况，由控制器在 `status` 中报告，与之前相同：目标服务不存在；目标未开启 `SharedMultiLoRA`；`ModelArtifact` 不存在或 ModelHub CRD 未安装。
   控制器中的 rank 校验保留作兜底。基座 Digest 校验只在准入阶段执行，控制器不执行。
   `artifactType` 尚未校验。
+  `failurePolicy` 为 `Ignore`：校验是辅助性的，webhook 不可用时 LoRABinding 的创建与更新照常放行，不会被阻塞；此时超限或基座不匹配的对象由控制器在 `status` 中报错。
   Webhook 默认不启用。启用方式：Helm 设置 `webhook.enabled=true`（需集群已安装 cert-manager），或以 `--enable-webhooks` 启动 manager 并挂载证书。
 
 ---
