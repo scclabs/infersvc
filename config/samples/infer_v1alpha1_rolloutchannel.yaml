@@ -1,0 +1,16 @@
+# Couples an RL training job (TrainJob) to an InferenceService that runs with
+# poolMode=RLRollout. The transport block is optional; defaults are applied by the CRD.
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: RolloutChannel
+metadata:
+  name: grpo-rollout-channel
+  namespace: default
+spec:
+  trainTaskRef:
+    name: grpo-run01
+  rolloutServiceRef:
+    name: qwen3-32b-rl-rollout
+  transport:
+    protocol: nccl-rdma
+    drainTimeoutSeconds: 30
+    abortInFlightOnTimeout: true

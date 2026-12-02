@@ -1,0 +1,12 @@
+# Minimal InferenceService: one SingleNode pool (topology.mode defaults to Auto).
+# Required by the CRD: spec.engine.image. Everything else has a default or is optional.
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen3-32b-minimal
+  namespace: default
+spec:
+  engine:
+    image: vllm/vllm-openai:v0.8.5-cuda12.4
+  modelRef:
+    name: qwen3-32b-instruct-bf16
