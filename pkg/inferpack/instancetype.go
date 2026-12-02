@@ -44,7 +44,6 @@ type InstanceTypeShape struct {
 	Memory       string
 	GPUs         int32
 	GPUModel     string
-	SharedMemory string
 	RDMA         bool
 	NodeSelector map[string]string
 	Toleration   *corev1.Toleration
@@ -64,7 +63,6 @@ func ParseInstanceType(obj *unstructured.Unstructured) (InstanceTypeShape, error
 		shape.GPUs = int32(gpus)
 	}
 	shape.GPUModel, _, _ = unstructured.NestedString(spec, "gpuType")
-	shape.SharedMemory, _, _ = unstructured.NestedString(spec, "sharedMemory")
 	shape.RDMA, _, _ = unstructured.NestedBool(spec, "rdma")
 	if sel, _, _ := unstructured.NestedStringMap(spec, "nodeSelector"); len(sel) > 0 {
 		shape.NodeSelector = sel
@@ -137,12 +135,6 @@ func ApplyInstanceTypeShape(svc *v1.InferenceService, shape InstanceTypeShape) b
 			res.RDMAHCA = 1
 			changed = true
 		}
-		if shape.SharedMemory != "" && shape.Memory != "" {
-			if ratio := shmRatioFor(shape.SharedMemory, shape.Memory); ratio != "" && res.ShmRatio != ratio {
-				res.ShmRatio = ratio
-				changed = true
-			}
-		}
 	}
 
 	apply(&svc.Spec.Topology.ResourcesPerWorker)
@@ -171,29 +163,6 @@ func ApplyInstanceTypeShape(svc *v1.InferenceService, shape InstanceTypeShape) b
 		changed = true
 	}
 	return changed
-}
-
-// shmRatioFor renders sharedMemory/memory as a shmRatio within (0,1], rounded
-// down to two decimals so the derived /dev/shm never exceeds the flavor's
-// recommendation. It returns "" when the ratio is unusable.
-func shmRatioFor(shared, memory string) string {
-	shm, shmErr := apiresource.ParseQuantity(shared)
-	mem, memErr := apiresource.ParseQuantity(memory)
-	if shmErr != nil || memErr != nil {
-		return ""
-	}
-	if shm.Value() <= 0 || mem.Value() <= 0 {
-		return ""
-	}
-	ratio := float64(shm.Value()) / float64(mem.Value())
-	if ratio > 1 {
-		ratio = 1
-	}
-	out := strconv.FormatFloat(ratio, 'f', 2, 64)
-	if out == "0.00" {
-		return ""
-	}
-	return out
 }
 
 func containsToleration(existing []corev1.Toleration, want *corev1.Toleration) bool {

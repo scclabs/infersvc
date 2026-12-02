@@ -168,7 +168,6 @@ status:
 | 机型字段 | 落地位置 | 冲突规则 |
 | --- | --- | --- |
 | `cpu` / `memory` / `gpu` / `gpuType` | `topology.resourcesPerWorker`（以及未显式声明 worker 的 prefill/decode 池） | 机型优先；显式声明了 worker 资源的池保持原样 |
-| `sharedMemory` | `resourcesPerWorker.shmRatio`（`sharedMemory / memory`，向下取整至两位小数） | 机型优先 |
 | `rdma` | `resourcesPerWorker.rdmaHCA: 1` 与 HostNetwork | 仅在未声明时补齐 |
 | `nodeSelector` | Pod `nodeSelector`（`gpuType` 另会写成 `nvidia.com/gpu.product`） | 取并集，显式 `spec.scheduling.nodeSelector` 同名 key 优先 |
 | `toleration` | Pod `tolerations` | 与 `spec.scheduling.tolerations` 合并去重，机型条目在前 |
