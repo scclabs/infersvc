@@ -1,0 +1,67 @@
+{{- if .Values.webhook.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "infersvc.fullname" . }}-webhook-service
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+spec:
+  ports:
+    - port: 443
+      protocol: TCP
+      targetPort: webhook-server
+  selector:
+    {{- include "infersvc.selectorLabels" . | nindent 4 }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ include "infersvc.fullname" . }}-selfsigned
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "infersvc.fullname" . }}-serving-cert
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+spec:
+  dnsNames:
+    - {{ include "infersvc.fullname" . }}-webhook-service.{{ .Release.Namespace }}.svc
+    - {{ include "infersvc.fullname" . }}-webhook-service.{{ .Release.Namespace }}.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: {{ include "infersvc.fullname" . }}-selfsigned
+  secretName: {{ include "infersvc.fullname" . }}-webhook-server-cert
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ printf "%s-lorabinding" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "infersvc.fullname" . }}-serving-cert
+webhooks:
+  - name: vlorabinding.kb.io
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: {{ include "infersvc.fullname" . }}-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-infer-scclabs-dev-v1alpha1-lorabinding
+        port: 443
+    failurePolicy: Fail
+    sideEffects: None
+    rules:
+      - apiGroups: ["infer.scclabs.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["lorabindings"]
+{{- end }}

@@ -207,10 +207,14 @@ status:
   registeredInEPP: true
 ```
 
-- **ValidatingWebhook 准入强校验**：
-  1. 校验 `adapterArtifactRef` 的 `artifactType == LoRAAdapter`；
-  2. 校验 `adapterArtifactRef.spec.baseModelRef.ociDigest` 与目标 `targetBaseServiceRef` 当前运行的基座 Digest 严格一致；
-  3. 校验 `adapterArtifactRef.spec.loraSpec.rank <= targetBaseServiceRef.spec.multiLoRA.maxLoRARank`。
+- **ValidatingWebhook 准入校验**（创建与更新时执行；删除不拦截）：
+  1. 校验 `adapterArtifactRef.spec.loraSpec.rank <= targetBaseServiceRef.spec.multiLoRA.maxLoRARank`；
+  2. 校验 `adapterArtifactRef.spec.baseModelRef.ociDigest` 与目标基座 `status.activeModelDigest` 一致。任一侧为空时跳过，即基座尚未完成调谐或制品未声明基座时不拦截。
+
+  准入阶段放行的情况，由控制器在 `status` 中报告，与之前相同：目标服务不存在；目标未开启 `SharedMultiLoRA`；`ModelArtifact` 不存在或 ModelHub CRD 未安装。
+  控制器中的 rank 校验保留作兜底。基座 Digest 校验只在准入阶段执行，控制器不执行。
+  `artifactType` 尚未校验。
+  Webhook 默认不启用。启用方式：Helm 设置 `webhook.enabled=true`（需集群已安装 cert-manager），或以 `--enable-webhooks` 启动 manager 并挂载证书。
 
 ---
 

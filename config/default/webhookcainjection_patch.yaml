@@ -1,0 +1,9 @@
+# Lets cert-manager inject the CA bundle into the ValidatingWebhookConfiguration.
+# The value is rewritten to the final Certificate name and namespace by the
+# replacements in kustomization.yaml.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: validating-webhook-configuration
+  annotations:
+    cert-manager.io/inject-ca-from: system/serving-cert

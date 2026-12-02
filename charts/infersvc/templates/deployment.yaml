@@ -43,6 +43,9 @@ spec:
             - --metrics-bind-address=0
             - --health-probe-bind-address=:8081
             - --leader-elect={{ .Values.leaderElection }}
+            {{- if .Values.webhook.enabled }}
+            - --enable-webhooks=true
+            {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -50,6 +53,11 @@ spec:
             - name: health
               containerPort: 8081
               protocol: TCP
+            {{- if .Values.webhook.enabled }}
+            - name: webhook-server
+              containerPort: 9443
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -70,6 +78,19 @@ spec:
             capabilities:
               drop:
                 - ALL
+          {{- if .Values.webhook.enabled }}
+          volumeMounts:
+            - name: webhook-certs
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
+          {{- end }}
+      {{- if .Values.webhook.enabled }}
+      volumes:
+        - name: webhook-certs
+          secret:
+            secretName: {{ include "infersvc.fullname" . }}-webhook-server-cert
+            defaultMode: 420
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

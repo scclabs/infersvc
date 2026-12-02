@@ -50,10 +50,12 @@ func main() {
 	var probeAddr string
 	var enableLeaderElection bool
 	var enableHTTP2 bool
+	var enableWebhooks bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false, "If set, HTTP/2 will be enabled for the metrics server.")
+	flag.BoolVar(&enableWebhooks, "enable-webhooks", false, "Serve admission webhooks (requires serving certs).")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -118,6 +120,15 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "tokenratelimitpolicy")
 		os.Exit(1)
+	}
+
+	if enableWebhooks {
+		if err := ctrl.NewWebhookManagedBy(mgr, &v1.LoRABinding{}).
+			WithValidator(&controller.LoRABindingValidator{Reader: mgr.GetAPIReader()}).
+			Complete(); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "lorabinding")
+			os.Exit(1)
+		}
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
