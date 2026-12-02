@@ -33,6 +33,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
@@ -67,6 +68,11 @@ var _ = BeforeSuite(func() {
 			filepath.Join("testdata", "crds"),
 		},
 		ErrorIfCRDPathMissing: true,
+		// Registers the generated ValidatingWebhookConfiguration against the
+		// local webhook server started below.
+		WebhookInstallOptions: envtest.WebhookInstallOptions{
+			Paths: []string{filepath.Join("..", "..", "config", "webhook")},
+		},
 	}
 
 	if dir := getFirstFoundEnvTestBinaryDir(); dir != "" {
@@ -84,6 +90,11 @@ var _ = BeforeSuite(func() {
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
+		WebhookServer: webhook.NewServer(webhook.Options{
+			Host:    testEnv.WebhookInstallOptions.LocalServingHost,
+			Port:    testEnv.WebhookInstallOptions.LocalServingPort,
+			CertDir: testEnv.WebhookInstallOptions.LocalServingCertDir,
+		}),
 	})
 	Expect(err).NotTo(HaveOccurred())
 
@@ -98,6 +109,10 @@ var _ = BeforeSuite(func() {
 		APIReader: mgr.GetAPIReader(),
 		Scheme:    mgr.GetScheme(),
 	}).SetupWithManager(mgr)).To(Succeed())
+
+	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.LoRABinding{}).
+		WithValidator(&LoRABindingValidator{Reader: mgr.GetAPIReader()}).
+		Complete()).To(Succeed())
 
 	Expect((&RolloutChannelReconciler{
 		Client: mgr.GetClient(),

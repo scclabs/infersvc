@@ -115,13 +115,25 @@ func (r *LoRABindingReconciler) validateArtifactRankAndBase(
 	binding *v1.LoRABinding,
 	baseSvc *v1.InferenceService,
 ) error {
-	artNS := binding.Spec.AdapterArtifactRef.Namespace
-	if artNS == "" {
-		artNS = binding.Namespace
-	}
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
+	}
+	art, err := lookupAdapterArtifact(ctx, reader, binding)
+	if err != nil || art == nil {
+		return err
+	}
+	return checkAdapterRank(art, baseSvc)
+}
+
+// lookupAdapterArtifact returns the ModelArtifact named by the binding's
+// adapterArtifactRef. It returns (nil, nil) when ModelHub is not installed or
+// the artifact does not exist; callers treat that as nothing to validate.
+// The reconciler and the admission webhook share this so they agree on it.
+func lookupAdapterArtifact(ctx context.Context, reader client.Reader, binding *v1.LoRABinding) (*unstructured.Unstructured, error) {
+	artNS := binding.Spec.AdapterArtifactRef.Namespace
+	if artNS == "" {
+		artNS = binding.Namespace
 	}
 	art := &unstructured.Unstructured{}
 	art.SetGroupVersionKind(schema.GroupVersionKind{
@@ -129,11 +141,17 @@ func (r *LoRABindingReconciler) validateArtifactRankAndBase(
 	})
 	err := reader.Get(ctx, types.NamespacedName{Namespace: artNS, Name: binding.Spec.AdapterArtifactRef.Name}, art)
 	if isCRDNotInstalled(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
+	return art, nil
+}
+
+// checkAdapterRank rejects an adapter whose spec.loraSpec.rank exceeds the
+// base's multiLoRA.maxLoRARank. A zero maxLoRARank means no limit.
+func checkAdapterRank(art *unstructured.Unstructured, baseSvc *v1.InferenceService) error {
 	if maxRank := baseSvc.Spec.MultiLoRA.MaxLoRARank; maxRank > 0 {
 		rank, found, _ := unstructured.NestedInt64(art.Object, "spec", "loraSpec", "rank")
 		if found && int32(rank) > maxRank {
