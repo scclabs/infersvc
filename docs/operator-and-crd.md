@@ -329,3 +329,21 @@ spec:
         maxConcurrentStreams: 2
         maxOutputTokensPerRequest: 4096
 ```
+
+---
+
+## 5. API 稳定性
+
+`v1alpha1` 采用分层冻结，决策与冻结清单见 [ADR 0001：分层冻结 v1alpha1](adr/0001-freeze-v1alpha1-in-layers.md)。
+
+| 层级 | 范围 | 承诺 |
+| --- | --- | --- |
+| 冻结 | `InferenceService` 中已被控制器读取的字段；`LoRABinding` 中已被读取的字段 | 兼容规则见下 |
+| experimental | `ModelRoute`、`TokenRateLimitPolicy`、`RolloutChannel` 全部字段；`InferenceService.spec.routing`、`spec.rateLimit` | 可能变更，每次变更在 PR 中注明；随里程碑验收后再冻结 |
+| 未冻结 | 已声明但无读取方的字段（如 `spec.displayName`、`spec.billingMode`） | 不承诺，实现后再决定 |
+
+**兼容规则（适用于冻结字段）**
+
+- 允许：新增可选字段；为枚举新增值（消费方需容忍未知值）。
+- 禁止：删除字段；改字段名；把可选字段改为必填；修改默认值；收紧校验；改变已有值的语义。
+- 缺陷修复若改变了可观察行为，须在 PR 中说明，并经负责人确认。
