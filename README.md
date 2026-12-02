@@ -58,6 +58,7 @@ InferSvc 以 CNCF **`llm-d`（Gateway API Inference Extension）** 与 **Envoy A
 
 - [架构总览与双模场景设计](docs/architecture.md) — 统一单层网关设计、双业务维度融合拓扑、关键工程决策（D1–D12）
 - [Operator 与 CRD 规范](docs/operator-and-crd.md) — `InferenceService`、`LoRABinding`、`ModelRoute`、`TokenRateLimitPolicy`、`RolloutChannel` 完整定义与状态机
+- [CRD 样例清单](config/samples/) — 五个 CRD 的最小样例，以及 `instanceTypeRef`、MultiNode、Disaggregated 样例；`test/samples` 会在 envtest 中逐个校验
 - [`llm-d` 深度编排与训推/RL 联动机制](docs/llmd-and-rl-synergy.md) — EPP 精确 KV Events 路由、分级缓存、多机 LWS/PD 分离编译规则与 RL 原子权重刷新协议
 - [北向网关、Token 精准计量与限速架构](docs/gateway-metering-and-ratelimit.md) — 双阶段 TPM/RPM 限速算法、流式断流补偿计费、多维账单拆分与多租户安全红线
 - [演进路线图](docs/roadmap.md) — M0–M4 里程碑划分与端到端性能/计费验收标准

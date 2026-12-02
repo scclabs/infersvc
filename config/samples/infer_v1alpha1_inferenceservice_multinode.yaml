@@ -1,0 +1,27 @@
+# Multi-node InferenceService (rendered as a LeaderWorkerSet): TP=8 x PP=2 across 2 nodes
+# with 8 GPUs per worker. Uses explicit resourcesPerWorker instead of instanceTypeRef.
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: deepseek-v3-multinode
+  namespace: default
+spec:
+  engine:
+    image: vllm/vllm-openai:v0.8.5-cuda12.4
+  modelRef:
+    name: deepseek-v3-bf16
+  topology:
+    mode: MultiNode
+    replicas: 1
+    tensorParallelSize: 8
+    pipelineParallelSize: 2
+    resourcesPerWorker:
+      gpus: 8
+      gpuModel: H800-80G
+      rdmaHCA: 1
+      cpu: "64"
+      memory: 1024Gi
+      shmRatio: "0.5"
+  scheduling:
+    nodeSelector:
+      scclabs.dev/gpu: H800-80G

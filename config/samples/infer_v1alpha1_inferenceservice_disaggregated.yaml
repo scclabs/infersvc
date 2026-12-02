@@ -1,0 +1,29 @@
+# Prefill/Decode disaggregated InferenceService. prefillPool and decodePool each carry their
+# own replicas, parallelism and resourcesPerWorker. kvTransferBackend needs RDMA-capable nodes.
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen3-32b-pd
+  namespace: default
+spec:
+  engine:
+    image: vllm/vllm-openai:v0.8.5-cuda12.4
+  modelRef:
+    name: qwen3-32b-instruct-bf16
+  topology:
+    mode: Disaggregated
+    kvTransferBackend: nixl-rdma
+    prefillPool:
+      replicas: 4
+      tensorParallelSize: 2
+      resourcesPerWorker:
+        gpus: 2
+        gpuModel: H800-80G
+        rdmaHCA: 1
+    decodePool:
+      replicas: 2
+      tensorParallelSize: 4
+      resourcesPerWorker:
+        gpus: 4
+        gpuModel: H800-80G
+        rdmaHCA: 1
