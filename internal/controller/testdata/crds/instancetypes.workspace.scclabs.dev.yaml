@@ -105,10 +105,6 @@ spec:
                 description: rdma requests one RDMA device via the rdma/hca extended
                   resource.
                 type: boolean
-              sharedMemory:
-                description: sharedMemory is the recommended /dev/shm size for workloads
-                  using this instance type.
-                type: string
               systemDiskGiB:
                 description: systemDiskGiB is the persistent system disk size for
                   interactive sandboxes/devboxes.
