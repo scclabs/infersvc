@@ -50,6 +50,8 @@ InferSvc 坚持 **“单层 Envoy 数据面、双模后端池编排”** 原则�
   └─────────────────────────┘  └─────────────────────────┘  └─────────────────────────┘
 ```
 
+> **实现状态（ADR 0001 §4，以代码为准）**：上图网关数据面中「[2] 注入用户 PriorityTier」与「[4] 流式计量后处理」属于设计目标，代码仓库中尚未实现，跟踪见 #15（infersvc-meter 规划项）。
+
 ---
 
 ## 3. 关键工程决策（D1–D12）
@@ -72,6 +74,11 @@ InferSvc 坚持 **“单层 Envoy 数据面、双模后端池编排”** 原则�
 InferSvc 管理的生产 Pod **默认禁用容器启动时访问公网拉取权重**。所有 `InferenceService` 与 `LoRABinding` 均引用 `ModelHub` 的 `ModelArtifact`：
 - 若对应 `ModelCache` 尚未就绪，InferSvc 自动请求创建 `ModelCache` 并将 `InferenceService` 置于 `WarmingCache` 阶段（此时**不分配 GPU Pod、不产生 GPU 计费**！）；
 - 待纯 CPU/IO 的缓存预热完成后，再调度 GPU Pod 直接挂载只读 CAS 目录秒级加载显存，彻底消除“占着昂贵 GPU 卡干等网络下载”的资源浪费。
+
+**实现状态（以代码为准，ADR 0001 §4）**：
+- 「`WarmingCache` 阶段」**已实现**：缓存未就绪时 `phase` 置为 `WarmingCache`（`internal/controller/inferenceservice_controller.go:267`）；等待逻辑见 `resolveModelMount`（`:307` 起），列出 `ModelCacheList` 并按 `spec.artifactRef.name` 匹配，未就绪时返回 `Waiting for ModelCache … to become Ready`（`:349`、`:370-372`）。
+- 「自动创建 `ModelCache`」**未实现**：非测试代码中没有创建 `ModelCache` 的调用，控制器只读取已有对象。尚无对应 issue，**待登记**。
+- 「不分配 GPU Pod、不产生 GPU 计费」**未实现**：`reconcileWorkloads` 在 `resolveModelMount` 之后无条件调用（`inferenceservice_controller.go:106`），缓存未就绪时仍会渲染工作负载；计费见 D11 的说明。跟踪：#24（静态证据，待在 envtest 中复现）。
 
 ### D5：强化学习（RL）在线联动采用原子版本栅栏（Drain → Sync → Flush KV → Resume）
 在 GRPO / Agentic RL 训练中，推理引擎生成的采样轨迹必须严格对应当前 `policy_version`。InferSvc 设计专门的 `RolloutChannel` 控制器：
@@ -104,8 +111,19 @@ vLLM 启动即预分配 90% 显存，且 Decode 阶段受限于显存带宽而�
 
 ### D11：独占推理池商业计费对齐 `TrainJob` / `DevBox`
 当租户选择独占 GPU 部署专属 `InferenceService` 时，不再按单次调用 Token 计费，而是按**实际占用的 GPU 实例时长**计费：
-- 复用与 `TrainJob` 一致的定点金额字符串 `pricePerHour`、`billingMode`（`OnDemand` | `Spot`）与 `status.segments[]` 计费段模型；
+- 复用与 `TrainJob` 一致的定点金额字符串 `pricePerReplicaHour`、`billingMode`（`OnDemand` | `Spot`）与 `status.segments[]` 计费段模型；
 - 计费起点严格定义为“副本组 Ready 可承接流量时刻”（**不含前期 `ModelCache` 预热阶段**），扩缩容发生时自动闭合旧副本数计费段并开启新副本数计费段，账目清晰可核对。
 
+**实现状态（以代码为准，ADR 0001 §4 与 §3.2）**：
+- 字段名已按代码更正：单价为 `spec.pricePerReplicaHour`（`api/v1alpha1/inferenceservice_types.go:339`），原文 `pricePerHour` 不存在。与 `TrainJob` 的字段一致性**待与 TrainJob 确认**。
+- `billingMode`：已声明（`inferenceservice_types.go:337`），非测试代码中无读取方，**未实现**，计费不区分 `OnDemand` 与 `Spot`。按 ADR 0001 §2.4 属于未冻结字段。
+- 段模型与扩缩容开/闭段**已实现**：`pkg/inferpack/segments.go:SyncBillingSegments`（`:35-66`）在副本数或单价变化时闭合旧段并开新段。段数上限为 64，超出截断（`segments.go:28`、`trimSegments`），是否可接受**待与 TrainJob 确认**（ADR 0001 §3.2）。
+- 计费起点**与设计不一致（未实现）**：`updateServiceStatus`（`inferenceservice_controller.go:253-257`）在 `readyReplicas == 0 && desiredReplicas > 0` 时以 `desiredReplicas` 计费，即在 Ready 之前即可开段。以 Ready 为准还是以代码为准，**待确认**；跟踪：#24。
+
 ### D12：用户等级与 EPP Flow Control 优先级端到端打通
-北向 `TokenRateLimitPolicy` 中定义的等级（`Critical` / `Standard` / `BatchBackground`）由网关校验后写入内部受保护 Header `x-infersvc-fairness-class` 与 `x-infersvc-priority`，直接映射至南向 `llm-d` EPP 的 **Flow Control 公平队列与优先级调度器**：在算力打满的高峰期，高优付费用户的在线请求优先出队，异步批处理流量自动退避排队，杜绝低优大请求饿死在线交互用户。
+北向 `TokenRateLimitPolicy` 中定义的等级由网关校验后写入内部受保护 Header `x-infersvc-fairness-class` 与 `x-infersvc-priority`，直接映射至南向 `llm-d` EPP 的 **Flow Control 公平队列与优先级调度器**：在算力打满的高峰期，高优付费用户的在线请求优先出队，异步批处理流量自动退避排队，杜绝低优大请求饿死在线交互用户。
+
+**实现状态（以代码为准，ADR 0001 §4）**：
+- 等级名称：设计稿中的 `Critical` / `Standard` / `BatchBackground` 与代码不一致。代码中等级为 `spec.tiers[].name`，由用户自定义字符串，仅校验非空与不重复（`api/v1alpha1/tokenratelimitpolicy_types.go:42-47`、`pkg/inferpack/gateway.go:RenderRateLimitConfigMap`）。文档示例已改用配置中的名称（`enterprise` / `pro` / `free`，见 `docs/operator-and-crd.md`）。是否改为固定三档枚举，属于设计决策，**待确认**。
+- 优先级数值：`spec.tiers[].eppPriorityLevel` 与 `fairnessWeight` 已声明，`RenderRateLimitConfigMap` 将整个 `spec` 序列化进 ConfigMap（`pkg/inferpack/gateway.go:131`）。消费方位于仓库外，**待验证**。
+- Header 写入（`x-infersvc-fairness-class`、`x-infersvc-priority`）**未实现**：代码中无写入逻辑，`x-infersvc-` 前缀在非测试代码中仅出现于 `pkg/inferpack/gateway.go:91`（`x-infersvc-model` 的路由匹配）。跟踪：#15（用户等级优先级 Header 属于 ext-proc 规划项）。
