@@ -103,9 +103,14 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	svc.Status.DesiredReplicas = desiredReplicas
 
 	topo := inferpack.EffectiveTopology(svc.Spec.Topology)
-	readyReplicas, err := r.reconcileWorkloads(ctx, &svc, topo, mount)
-	if err != nil {
-		return ctrl.Result{}, err
+	// Serving pods must not hold GPUs while the model is still warming up:
+	// workloads are rendered only once the ModelCache is Ready (issue #24).
+	var readyReplicas int32
+	if cacheReady {
+		readyReplicas, err = r.reconcileWorkloads(ctx, &svc, topo, mount)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	poolApplied, err := r.reconcileEPPAndAutoscaling(ctx, &svc, topo, now)
@@ -251,7 +256,8 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	now time.Time,
 ) {
 	billReplicas := readyReplicas
-	if svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if svc.Spec.DesiredState == v1.DesiredStateStopped || !cacheReady {
+		// Nothing is serving while stopped or warming; do not bill the desired count.
 		billReplicas = 0
 	} else if billReplicas == 0 && desiredReplicas > 0 {
 		billReplicas = desiredReplicas

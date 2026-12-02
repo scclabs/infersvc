@@ -1,0 +1,94 @@
+package controller
+
+import (
+	"fmt"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+)
+
+// Issue #24: while the ModelCache is not Ready the service is in WarmingCache
+// and must neither render workloads nor open a billing segment. Before the fix
+// the reconciler rendered the Deployment and billed the desired replica count.
+var _ = Describe("Warmup gate (issue #24)", func() {
+	const (
+		warmNS       = "default"
+		warmArtifact = "warmup-artifact"
+		warmCache    = "warmup-cache"
+		warmSvcName  = "warmup-llm"
+	)
+
+	It("renders no workload and bills nothing while a ModelCache is not Ready", func() {
+		artifact := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+			"kind":       "ModelArtifact",
+			"metadata":   map[string]any{"name": warmArtifact, "namespace": warmNS},
+			"spec":       map[string]any{"ociDigest": "sha256:0123456789abcdef"},
+		}}
+		artifact.SetGroupVersionKind(inferServicGVK("ModelArtifact"))
+		Expect(k8sClient.Create(ctx, artifact)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, artifact) })
+
+		cache := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+			"kind":       "ModelCache",
+			"metadata":   map[string]any{"name": warmCache, "namespace": warmNS},
+			"spec": map[string]any{
+				"artifactRef": map[string]any{"name": warmArtifact},
+			},
+			"status": map[string]any{"phase": "WarmingUp"},
+		}}
+		cache.SetGroupVersionKind(inferServicGVK("ModelCache"))
+		Expect(k8sClient.Create(ctx, cache)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, cache) })
+
+		svc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: warmSvcName, Namespace: warmNS},
+			Spec: v1.InferenceServiceSpec{
+				ModelRef:            v1.ModelRef{Name: warmArtifact},
+				PoolMode:            v1.PoolModeDedicatedTenant,
+				PricePerReplicaHour: "4.50",
+				Engine:              v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
+				Topology: v1.InferTopologySpec{
+					Mode:               v1.TopologySingleNode,
+					Replicas:           2,
+					ResourcesPerWorker: v1.WorkerResources{GPUs: 1},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
+
+		key := types.NamespacedName{Name: warmSvcName, Namespace: warmNS}
+
+		// Wait until the reconciler has run far enough to set the cache gate.
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
+			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseWarmingCache))
+		}, testTimeout, testInterval).Should(Succeed())
+
+		var cur v1.InferenceService
+		Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
+
+		// (a) No Deployment is rendered while the cache is not Ready.
+		var dep appsv1.Deployment
+		err := k8sClient.Get(ctx, key, &dep)
+		By(fmt.Sprintf("OBSERVED (a) Deployment get err=%v", err))
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "workload must not be rendered while WarmingCache")
+
+		// (b) No billing segment is opened while not Ready, although desired is 2.
+		By(fmt.Sprintf("OBSERVED (b) phase=%s desiredReplicas=%d readyReplicas=%d segments=%+v",
+			cur.Status.Phase, cur.Status.DesiredReplicas, cur.Status.ReadyReplicas, cur.Status.Segments))
+		Expect(cur.Status.DesiredReplicas).To(Equal(int32(2)))
+		Expect(cur.Status.Segments).To(BeEmpty())
+	})
+})
