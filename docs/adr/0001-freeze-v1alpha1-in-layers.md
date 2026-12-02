@@ -8,13 +8,13 @@
 
 - M0 最后一项"跨项目契约评审，冻结 `v1alpha1`"未完成（`docs/roadmap.md`）。
 - 近期仍在改 API：#6 增加 `spec.instanceTypeRef` 与显式 `spec.scheduling`；#7 改为从 `ModelCache.status.mountSpec` 绑定 PVC。下游（ModelHub、TrainJob、metering）无法依赖一个仍在变化的契约。
-- 各 CRD 实现程度不一。`InferenceService` 与 `LoRABinding` 已有控制器并被消费；`ModelRoute`、`TokenRateLimitPolicy`、`RolloutChannel` 有控制器，但部分字段声明后没有任何读取方（见第 3 节与第 2.4 节）。
+- 各 CRD 实现程度不一。`InferenceService` 与 `LoRABinding` 已有控制器并被消费；`ModelRoute`、`TokenRateLimitPolicy`、`RolloutChannel` 有控制器，但部分字段声明后没有任何读取方（见第 2.3 节与第 2.4 节）。
 
 ## 决定
 
 1. 采用分层冻结。
    - **冻结**：`InferenceService` 中已被控制器读取的字段（第 2.1 节）；`LoRABinding` 中已被读取的字段（第 2.2 节）。
-   - **experimental**：`ModelRoute`、`TokenRateLimitPolicy`、`RolloutChannel` 三个 CRD 的全部字段，以及 `InferenceService` 中仅作为其伴生投影的 `spec.routing`、`spec.rateLimit` 字段块（第 3 节）。
+   - **experimental**：`ModelRoute`、`TokenRateLimitPolicy`、`RolloutChannel` 三个 CRD 的全部字段，以及 `InferenceService` 中仅作为其伴生投影的 `spec.routing`、`spec.rateLimit` 字段块（第 2.3 节）。
    - **未冻结**：已声明但没有读取方的字段（第 2.4 节）。这些字段不承诺稳定，实现后再决定是否纳入冻结。
 2. 兼容规则（适用于冻结字段，同样写入 `docs/operator-and-crd.md`）：
    - 允许：新增可选字段；给枚举新增值（消费方需容忍未知值）。
@@ -65,7 +65,7 @@
 - `spec.loras[].{name,artifactName,artifactNamespace,exposedModelName}`（`artifactName`、`exposedModelName` 必填）。读取：`companions.go`。
 - `spec.scheduling.nodeSelector`、`spec.scheduling.tolerations`。读取：`topology.go`、`instancetype.go`。
 
-**status**（冻结字段名与类型；取值语义受第 4 节契约点约束）
+**status**（冻结字段名与类型；取值语义受第 3 节契约点约束）
 
 - `status.phase`、`status.message`、`status.observedGeneration`、`status.activeModelDigest`、`status.instanceType`、`status.boundModelCache`、`status.inferencePoolName`、`status.eppServiceEndpoint`、`status.readyReplicas`、`status.desiredReplicas`、`status.activeLoRABindings`、`status.currentRevision`、`status.canaryRevision`、`status.segments[].{replicaCount,pricePerReplicaHour,startTime,endTime}`、`status.conditions[]`。
 - `status.phase` 实际写入的值：`Ready`、`Starting`、`Stopped`、`WarmingCache`、`Degraded`。`Pending`、`Updating` 已声明但未写入。
@@ -90,7 +90,7 @@
 - **`RolloutChannel`**：`spec.trainTaskRef`、`spec.rolloutServiceRef`、`spec.transport.protocol`、`spec.transport.flushEPPAndEngineKVCache`、`spec.targetPolicyVersion`；`status.phase`、`status.activePolicyVersion`、`status.totalSyncCount`。
   - `spec.transport.drainTimeoutSeconds`、`spec.transport.abortInFlightOnTimeout`：**无读取方**。
   - `status.lastSyncDurationMilliseconds`：**未写入**。
-- **`InferenceService` 伴生投影块**：`spec.routing.*`、`spec.rateLimit.*`。它们的语义由 `ModelRoute`、`TokenRateLimitPolicy` 决定，随其状态一并列为 experimental。`spec.routing.pricing.*` 同时属于计量契约，见第 4 节。
+- **`InferenceService` 伴生投影块**：`spec.routing.*`、`spec.rateLimit.*`。它们的语义由 `ModelRoute`、`TokenRateLimitPolicy` 决定，随其状态一并列为 experimental。`spec.routing.pricing.*` 同时属于计量契约，见第 3 节。
 
 ### 2.4 未冻结（已声明，无读取方）
 
