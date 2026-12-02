@@ -41,7 +41,6 @@ func TestParseInstanceType(t *testing.T) {
 		"memory":       "256Gi",
 		"gpu":          int64(1),
 		"gpuType":      "h100",
-		"sharedMemory": "64Gi",
 		"rdma":         true,
 		"nodeSelector": map[string]any{"scclabs.dev/pool": "bare-metal"},
 		"toleration": map[string]any{
@@ -54,8 +53,8 @@ func TestParseInstanceType(t *testing.T) {
 	if shape.CPU != 32 || shape.GPUs != 1 || shape.GPUModel != "h100" || !shape.RDMA {
 		t.Fatalf("shape = %+v", shape)
 	}
-	if shape.Memory != "256Gi" || shape.SharedMemory != "64Gi" {
-		t.Fatalf("memory = %q shared = %q", shape.Memory, shape.SharedMemory)
+	if shape.Memory != "256Gi" {
+		t.Fatalf("memory = %q", shape.Memory)
 	}
 	if shape.NodeSelector["scclabs.dev/pool"] != "bare-metal" {
 		t.Fatalf("nodeSelector = %v", shape.NodeSelector)
@@ -95,7 +94,6 @@ func TestApplyInstanceTypeShape(t *testing.T) {
 		Memory:       "256Gi",
 		GPUs:         1,
 		GPUModel:     "h100",
-		SharedMemory: "64Gi",
 		RDMA:         true,
 		NodeSelector: map[string]string{"scclabs.dev/pool": "bare-metal", "gpu-class": "h100"},
 		Toleration:   &corev1.Toleration{Key: "gpu", Operator: corev1.TolerationOpExists},
@@ -108,8 +106,9 @@ func TestApplyInstanceTypeShape(t *testing.T) {
 	if worker.CPU != "32" || worker.Memory != "256Gi" || worker.GPUs != 1 || worker.GPUModel != "h100" {
 		t.Fatalf("worker = %+v", worker)
 	}
-	if worker.RDMAHCA != 1 || worker.ShmRatio != "0.25" {
-		t.Fatalf("rdma/shm = %d/%q, want 1/0.25", worker.RDMAHCA, worker.ShmRatio)
+	// /dev/shm is the workload's own ratio; the flavor never overrides it.
+	if worker.RDMAHCA != 1 || worker.ShmRatio != "" {
+		t.Fatalf("rdma/shm = %d/%q, want 1/\"\"", worker.RDMAHCA, worker.ShmRatio)
 	}
 	if got := svc.Spec.Topology.PrefillPool.ResourcesPerWorker; got.GPUs != 1 || got.CPU != "32" {
 		t.Fatalf("prefill pool = %+v, want the flavor inherited", got)

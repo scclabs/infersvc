@@ -45,7 +45,6 @@ func instanceTypeFixture(name string, cpu, gpu int64) *unstructured.Unstructured
 			"memory":       "256Gi",
 			"gpu":          gpu,
 			"gpuType":      "h100",
-			"sharedMemory": "64Gi",
 			"nodeSelector": map[string]any{"scclabs.dev/pool": "bare-metal"},
 			"toleration": map[string]any{
 				"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule",
