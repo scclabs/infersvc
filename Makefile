@@ -1,5 +1,6 @@
 IMG ?= controller:latest
-YEAR ?= $(shell date +%Y)
+# 版权年份固定为 2026，与现有生成文件头保持一致；不得取当前日期，否则跨年后 generated 检查会失败（#25）。
+YEAR ?= 2026
 
 ifeq (,$(shell go env GOBIN))
 GOBIN=$(shell go env GOPATH)/bin
