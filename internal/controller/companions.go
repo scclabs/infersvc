@@ -106,7 +106,10 @@ func (r *InferenceServiceReconciler) adoptLegacyCompanion(ctx context.Context, s
 	refs := existing.GetOwnerReferences()
 	kept := make([]metav1.OwnerReference, 0, len(refs))
 	for _, ref := range refs {
-		if ref.UID == svc.UID {
+		// Only the stale non-controller projection is dropped. The controller
+		// reference this service wrote on a previous reconcile is kept, so an
+		// already-owned companion never loses its owner between reconciles.
+		if ref.UID == svc.UID && (ref.Controller == nil || !*ref.Controller) {
 			continue
 		}
 		kept = append(kept, ref)
