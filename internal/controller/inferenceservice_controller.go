@@ -24,6 +24,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -103,10 +104,19 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	svc.Status.DesiredReplicas = desiredReplicas
 
 	topo := inferpack.EffectiveTopology(svc.Spec.Topology)
-	// Serving pods must not hold GPUs while the model is still warming up:
-	// workloads are rendered only once the ModelCache is Ready (issue #24).
+	// A service that has never started must not hold GPUs while its model is
+	// still warming up, so its workloads are rendered only once the ModelCache
+	// is Ready (issue #24). A service that is already running keeps its
+	// workloads reconciled and billed when the cache is rebuilt.
+	hasWorkloads := false
+	if !cacheReady {
+		hasWorkloads, err = r.hasServingWorkloads(ctx, &svc, topo, mount)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	var readyReplicas int32
-	if cacheReady {
+	if cacheReady || hasWorkloads {
 		readyReplicas, err = r.reconcileWorkloads(ctx, &svc, topo, mount)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -134,7 +144,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	svc.Status.ActiveLoRABindings = activeLoRAs
 	svc.Status.ReadyReplicas = readyReplicas
 
-	r.updateServiceStatus(&svc, poolApplied, cacheReady, cacheMsg, readyReplicas, desiredReplicas, now)
+	r.updateServiceStatus(&svc, poolApplied, cacheReady, hasWorkloads, cacheMsg, readyReplicas, desiredReplicas, now)
 
 	if !equalServiceStatus(origStatus, &svc.Status) {
 		if err := r.Status().Update(ctx, &svc); err != nil {
@@ -248,16 +258,52 @@ func (r *InferenceServiceReconciler) applyHPAFallback(ctx context.Context, svc *
 	return serverSideApply(ctx, r.Client, hpa)
 }
 
+// hasServingWorkloads reports whether the workloads this service renders already
+// exist. A service without them has never started; one with them is running and
+// must keep being reconciled and billed while its ModelCache is not Ready.
+func (r *InferenceServiceReconciler) hasServingWorkloads(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	topo v1.TopologyMode,
+	mount inferpack.ModelMountSpec,
+) (bool, error) {
+	if topo == v1.TopologyMultiNode {
+		lws := inferpack.RenderLeaderWorkerSet(svc, mount)
+		cur := &unstructured.Unstructured{}
+		cur.SetGroupVersionKind(lws.GroupVersionKind())
+		err := r.Get(ctx, client.ObjectKeyFromObject(lws), cur)
+		if err == nil {
+			return true, nil
+		}
+		if apierrors.IsNotFound(err) || isCRDNotInstalled(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, dep := range inferpack.RenderDeployments(svc, mount) {
+		var cur appsv1.Deployment
+		err := r.Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &cur)
+		if err == nil {
+			return true, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
 func (r *InferenceServiceReconciler) updateServiceStatus(
 	svc *v1.InferenceService,
-	poolApplied, cacheReady bool,
+	poolApplied, cacheReady, hasWorkloads bool,
 	cacheMsg string,
 	readyReplicas, desiredReplicas int32,
 	now time.Time,
 ) {
 	billReplicas := readyReplicas
-	if svc.Spec.DesiredState == v1.DesiredStateStopped || !cacheReady {
-		// Nothing is serving while stopped or warming; do not bill the desired count.
+	if svc.Spec.DesiredState == v1.DesiredStateStopped || (!cacheReady && !hasWorkloads) {
+		// Nothing is serving while stopped, or while warming with no workload yet;
+		// do not bill the desired count.
 		billReplicas = 0
 	} else if billReplicas == 0 && desiredReplicas > 0 {
 		billReplicas = desiredReplicas
