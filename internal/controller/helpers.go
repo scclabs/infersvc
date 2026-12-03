@@ -59,13 +59,7 @@ func serverSideApplyOwned(
 	owner client.Object,
 	u *unstructured.Unstructured,
 ) (bool, error) {
-	if err := controllerutil.SetControllerReference(owner, u, scheme); err != nil {
-		return false, err
-	}
-	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
-	unstructured.RemoveNestedField(u.Object, "status")
-	err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
-		client.FieldOwner(fieldOwner), client.ForceOwnership)
+	err := applyOwned(ctx, c, scheme, owner, u)
 	if isCRDNotInstalled(err) {
 		return false, nil
 	}
@@ -73,6 +67,38 @@ func serverSideApplyOwned(
 		return false, err
 	}
 	return true, nil
+}
+
+// applyOwned server-side applies u with owner as its controller and returns the
+// raw apply error, so callers decide which failures mean "kind not served".
+func applyOwned(
+	ctx context.Context,
+	c client.Client,
+	scheme *runtime.Scheme,
+	owner client.Object,
+	u *unstructured.Unstructured,
+) error {
+	if err := controllerutil.SetControllerReference(owner, u, scheme); err != nil {
+		return err
+	}
+	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
+	unstructured.RemoveNestedField(u.Object, "status")
+	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
+		client.FieldOwner(fieldOwner), client.ForceOwnership)
+}
+
+// inferencePoolApplyResult maps an InferencePool apply error onto (applied, err).
+// Only a missing kind (the GAIE CRD is absent or does not serve the rendered
+// version) is reported as applied=false with no error; any other failure is
+// returned so InferencePoolReady can carry its real cause.
+func inferencePoolApplyResult(applyErr error) (bool, error) {
+	if applyErr == nil {
+		return true, nil
+	}
+	if meta.IsNoMatchError(applyErr) {
+		return false, nil
+	}
+	return false, applyErr
 }
 
 func isCRDNotInstalled(err error) bool {
