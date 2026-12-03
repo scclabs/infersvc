@@ -114,9 +114,10 @@ func RenderEPPDeployment(svc *v1.InferenceService) *appsv1.Deployment {
 						Name:  "epp",
 						Image: eppImg,
 						Args: []string{
-							"--pool-name=" + InferencePoolName(svc.Name),
-							"--pool-namespace=" + svc.Namespace,
-							"--grpc-port=" + fmt.Sprintf("%d", DefaultEPPPort),
+							// Flag names follow the DefaultEPPImage (epp:v0.3.0) Usage: single-dash, camelCase.
+							"-poolName=" + InferencePoolName(svc.Name),
+							"-poolNamespace=" + svc.Namespace,
+							"-grpcPort=" + fmt.Sprintf("%d", DefaultEPPPort),
 						},
 						Ports: []corev1.ContainerPort{{
 							Name:          "grpc",
