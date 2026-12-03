@@ -74,7 +74,7 @@ func RenderServingService(svc *v1.InferenceService) *corev1.Service {
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{
 				v1.LabelService: svc.Name,
-				v1.LabelRole:    roleServing,
+				v1.LabelServing: v1.LabelServingValue,
 			},
 			Ports: ports,
 		},
@@ -240,7 +240,7 @@ func RenderInferencePool(svc *v1.InferenceService) *unstructured.Unstructured {
 			"selector": map[string]any{
 				"matchLabels": map[string]any{
 					v1.LabelService: svc.Name,
-					v1.LabelRole:    roleServing,
+					v1.LabelServing: v1.LabelServingValue,
 				},
 			},
 			"targetPorts": []any{

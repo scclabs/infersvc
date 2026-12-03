@@ -40,6 +40,13 @@ const (
 	LabelCompanion = "infer.scclabs.dev/companion"
 	// LabelRole identifies the serving role ("serving", "canary", "prefill", "decode", "epp").
 	LabelRole = "infer.scclabs.dev/role"
+	// LabelServing marks engine Pods that accept user traffic ("true"): serving, prefill, and decode
+	// (including MultiNode LeaderWorkerSet templates). Canary and EPP Pods do not carry it. The
+	// user-facing Service and InferencePool select on it, so role names can change without
+	// re-pointing traffic.
+	LabelServing = "infer.scclabs.dev/serving"
+	// LabelServingValue is the LabelServing value that marks a Pod as accepting user traffic.
+	LabelServingValue = "true"
 	// LabelRevision records the revision hash on rollout deployments.
 	LabelRevision = "infer.scclabs.dev/revision"
 	// LabelIsolate disables external inference traffic when declared on Pods.

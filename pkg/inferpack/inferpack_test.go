@@ -227,7 +227,7 @@ func TestRenderInferencePoolUsesServedV1Schema(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("spec.selector.matchLabels missing: found=%v err=%v", found, err)
 	}
-	if matchLabels[v1.LabelService] != svc.Name || matchLabels[v1.LabelRole] != roleServing {
+	if matchLabels[v1.LabelService] != svc.Name || matchLabels[v1.LabelServing] != v1.LabelServingValue || len(matchLabels) != 2 {
 		t.Errorf("selector.matchLabels = %v", matchLabels)
 	}
 
