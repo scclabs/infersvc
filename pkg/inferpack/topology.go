@@ -93,7 +93,10 @@ func EffectiveTopology(spec v1.InferTopologySpec) v1.TopologyMode {
 	return v1.TopologySingleNode
 }
 
-// ComputeDesiredReplicas calculates the desired replica count honoring Stopped and Autoscaling bounds.
+// ComputeDesiredReplicas calculates the desired replica count in the unit the
+// workloads take: LeaderWorkerSet groups for MultiNode, replicas otherwise.
+// It honors Stopped and Autoscaling bounds, and feeds RenderLeaderWorkerSet's
+// spec.replicas directly.
 func ComputeDesiredReplicas(svc *v1.InferenceService) int32 {
 	if svc.Spec.DesiredState == v1.DesiredStateStopped {
 		return 0
@@ -113,6 +116,24 @@ func ComputeDesiredReplicas(svc *v1.InferenceService) int32 {
 	desired := max(svc.Spec.Topology.Replicas, 1)
 	if svc.Spec.Autoscaling != nil && svc.Spec.Autoscaling.MinReplicas != nil {
 		desired = *svc.Spec.Autoscaling.MinReplicas
+	}
+	return desired
+}
+
+// LeaderWorkerGroupSize returns the Pods in one MultiNode group: the pipeline
+// parallel size, but never fewer than a leader plus one worker. It is the single
+// source of the LeaderWorkerSet size, so status and spec cannot drift (#64).
+func LeaderWorkerGroupSize(svc *v1.InferenceService) int32 {
+	return max(svc.Spec.Topology.PipelineParallelSize, 2)
+}
+
+// ComputeDesiredPods returns the desired serving Pod count, the unit status and
+// metering use. MultiNode counts groupSize Pods per group; Disaggregated already
+// sums one Pod per pool replica; other topologies match ComputeDesiredReplicas.
+func ComputeDesiredPods(svc *v1.InferenceService) int32 {
+	desired := ComputeDesiredReplicas(svc)
+	if EffectiveTopology(svc.Spec.Topology) == v1.TopologyMultiNode {
+		return desired * LeaderWorkerGroupSize(svc)
 	}
 	return desired
 }
@@ -281,8 +302,8 @@ func renderSingleDeployment(
 // RenderLeaderWorkerSet builds a leaderworkerset.x-k8s.io/v1 object for MultiNode serving.
 func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) (*unstructured.Unstructured, error) {
 	replicas := int64(ComputeDesiredReplicas(svc))
+	groupSize := int64(LeaderWorkerGroupSize(svc))
 	pp := max(svc.Spec.Topology.PipelineParallelSize, 1)
-	groupSize := max(int64(pp), 2)
 	tp := max(svc.Spec.Topology.TensorParallelSize, 1)
 
 	leaderTmpl := BuildWorkerPodTemplate(svc, roleServing, tp, pp, svc.Spec.Topology.ResourcesPerWorker, mount, true)
@@ -493,7 +514,9 @@ func servesUserTraffic(role string) bool {
 	}
 }
 
-// WorkloadLabels merges propagated workspace/Kueue labels with InferSvc ownership labels.
+// WorkloadLabels merges propagated workspace/Kueue labels with InferSvc ownership
+// labels. app.kubernetes.io/{name,component} let metering attribute Pods to the
+// InferenceService; selectors never use them, so they can change freely.
 func WorkloadLabels(svc *v1.InferenceService, role string) map[string]string {
 	out := map[string]string{}
 	for k, v := range svc.Labels {
@@ -510,10 +533,12 @@ func WorkloadLabels(svc *v1.InferenceService, role string) map[string]string {
 		out[v1.LabelQueueName] = svc.Spec.QueueName
 	}
 	maps.Copy(out, map[string]string{
-		v1.LabelManagedBy: v1.ManagedBy,
-		v1.LabelService:   svc.Name,
-		v1.LabelRole:      role,
-		v1.LabelRevision:  RevisionHash(svc),
+		v1.LabelManagedBy:    v1.ManagedBy,
+		v1.LabelAppName:      svc.Name,
+		v1.LabelAppComponent: role,
+		v1.LabelService:      svc.Name,
+		v1.LabelRole:         role,
+		v1.LabelRevision:     RevisionHash(svc),
 	})
 	return out
 }
