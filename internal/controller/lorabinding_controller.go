@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,9 +34,24 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+)
+
+const (
+	// loRABindingBaseIndex indexes LoRABindings by the base InferenceService
+	// they target, as "<namespace>/<name>". The namespace defaults to the
+	// binding's own namespace, matching how Reconcile resolves the reference.
+	loRABindingBaseIndex = "spec.targetBaseServiceRef"
+
+	// loRABindingConditionalRequeue retries a binding blocked by a temporary
+	// base state, such as a missing base or multiLoRA still disabled. The
+	// InferenceService watch normally re-enqueues it as soon as the base
+	// changes; the requeue is the safety net for a missed or deleted event.
+	loRABindingConditionalRequeue = 30 * time.Second
 )
 
 // LoRABindingReconciler validates adapter compatibility and registers active LoRAs for SharedMultiLoRA pools.
@@ -75,7 +91,13 @@ func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			Type: condReady, Status: metav1.ConditionFalse, Reason: "TargetNotFound",
 			Message: binding.Status.Message, ObservedGeneration: binding.Generation,
 		})
-		return ctrl.Result{}, r.Status().Update(ctx, &binding)
+		// A missing base is recoverable: the InferenceService watch enqueues
+		// this binding when it appears, and the requeue covers a missed event.
+		var res ctrl.Result
+		if apierrors.IsNotFound(err) {
+			res.RequeueAfter = loRABindingConditionalRequeue
+		}
+		return res, r.Status().Update(ctx, &binding)
 	}
 
 	if baseSvc.Spec.PoolMode != v1.PoolModeSharedMultiLoRA || baseSvc.Spec.MultiLoRA == nil || !baseSvc.Spec.MultiLoRA.Enabled {
@@ -85,7 +107,9 @@ func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			Type: condReady, Status: metav1.ConditionFalse, Reason: "MultiLoRADisabled",
 			Message: binding.Status.Message, ObservedGeneration: binding.Generation,
 		})
-		return ctrl.Result{}, r.Status().Update(ctx, &binding)
+		// Enabling multiLoRA later is recoverable: the watch reacts to the base
+		// update immediately, and the requeue retries if that event is missed.
+		return ctrl.Result{RequeueAfter: loRABindingConditionalRequeue}, r.Status().Update(ctx, &binding)
 	}
 
 	if err := r.validateArtifactRankAndBase(ctx, &binding, &baseSvc); err != nil {
@@ -227,9 +251,48 @@ func (r *LoRABindingReconciler) syncLoRAConfigMap(ctx context.Context, baseSvc *
 	return serverSideApply(ctx, r.Client, cm)
 }
 
+// indexLoRABindingBase is the field-index extractor for loRABindingBaseIndex.
+func indexLoRABindingBase(obj client.Object) []string {
+	binding, ok := obj.(*v1.LoRABinding)
+	if !ok {
+		return nil
+	}
+	ns := binding.Spec.TargetBaseServiceRef.Namespace
+	if ns == "" {
+		ns = binding.Namespace
+	}
+	return []string{ns + "/" + binding.Spec.TargetBaseServiceRef.Name}
+}
+
+// bindingsForBase maps an InferenceService event to the LoRABindings that
+// target it, so that enabling multiLoRA on the base re-reconciles bindings
+// already marked Failed without editing the binding.
+func (r *LoRABindingReconciler) bindingsForBase(ctx context.Context, obj client.Object) []reconcile.Request {
+	bindings := &v1.LoRABindingList{}
+	key := obj.GetNamespace() + "/" + obj.GetName()
+	if err := r.List(ctx, bindings, client.MatchingFields{loRABindingBaseIndex: key}); err != nil {
+		logf.FromContext(ctx).Error(err, "Listing LoRABindings for InferenceService",
+			"namespace", obj.GetNamespace(), "name", obj.GetName())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(bindings.Items))
+	for i := range bindings.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
+			Namespace: bindings.Items[i].Namespace, Name: bindings.Items[i].Name,
+		}})
+	}
+	return requests
+}
+
 func (r *LoRABindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(), &v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase,
+	); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1.LoRABinding{}).
+		Watches(&v1.InferenceService{}, handler.EnqueueRequestsFromMapFunc(r.bindingsForBase)).
 		Named("lorabinding").
 		Complete(r)
 }
