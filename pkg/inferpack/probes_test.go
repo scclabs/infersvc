@@ -106,7 +106,7 @@ func TestLeaderWorkerSetProbesOnLeaderOnly(t *testing.T) {
 	svc.Spec.Topology.TensorParallelSize = 4
 	svc.Spec.Topology.PipelineParallelSize = 2
 	svc.Spec.Topology.ResourcesPerWorker.GPUs = 4
-	lws := RenderLeaderWorkerSet(svc, ModelMountSpec{})
+	lws := mustRenderLeaderWorkerSet(t, svc, ModelMountSpec{})
 
 	leader := lwsContainers(t, lws, "leaderTemplate")
 	assertUnstructuredHTTPProbes(t, "leader", leader[0])

@@ -62,19 +62,3 @@ func engineHTTPProbes(svc *v1.InferenceService) (readiness, startup *corev1.Prob
 	}
 	return readiness, startup
 }
-
-// probeToMap converts a Probe into the unstructured form used by LeaderWorkerSet templates.
-func probeToMap(p *corev1.Probe) map[string]any {
-	out := map[string]any{
-		"httpGet": map[string]any{
-			"path":    p.HTTPGet.Path,
-			fieldPort: int64(p.HTTPGet.Port.IntValue()),
-		},
-		"periodSeconds":    int64(p.PeriodSeconds),
-		"failureThreshold": int64(p.FailureThreshold),
-	}
-	if p.TimeoutSeconds > 0 {
-		out["timeoutSeconds"] = int64(p.TimeoutSeconds)
-	}
-	return out
-}

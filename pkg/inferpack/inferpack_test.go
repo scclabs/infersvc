@@ -135,7 +135,7 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 	if got := EffectiveTopology(svc.Spec.Topology); got != v1.TopologyMultiNode {
 		t.Fatalf("EffectiveTopology = %q, want MultiNode", got)
 	}
-	lws := RenderLeaderWorkerSet(svc, ModelMountSpec{})
+	lws := mustRenderLeaderWorkerSet(t, svc, ModelMountSpec{})
 	if lws.GetKind() != "LeaderWorkerSet" {
 		t.Fatalf("kind = %q", lws.GetKind())
 	}

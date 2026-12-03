@@ -170,7 +170,10 @@ func (r *InferenceServiceReconciler) reconcileWorkloads(
 	mount inferpack.ModelMountSpec,
 ) (int32, error) {
 	if topo == v1.TopologyMultiNode {
-		lws := inferpack.RenderLeaderWorkerSet(svc, mount)
+		lws, err := inferpack.RenderLeaderWorkerSet(svc, mount)
+		if err != nil {
+			return 0, err
+		}
 		if _, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, lws); err != nil {
 			return 0, err
 		}
@@ -292,10 +295,13 @@ func (r *InferenceServiceReconciler) hasServingWorkloads(
 	mount inferpack.ModelMountSpec,
 ) (bool, error) {
 	if topo == v1.TopologyMultiNode {
-		lws := inferpack.RenderLeaderWorkerSet(svc, mount)
+		lws, err := inferpack.RenderLeaderWorkerSet(svc, mount)
+		if err != nil {
+			return false, err
+		}
 		cur := &unstructured.Unstructured{}
 		cur.SetGroupVersionKind(lws.GroupVersionKind())
-		err := r.Get(ctx, client.ObjectKeyFromObject(lws), cur)
+		err = r.Get(ctx, client.ObjectKeyFromObject(lws), cur)
 		if err == nil {
 			return true, nil
 		}
