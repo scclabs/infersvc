@@ -553,6 +553,14 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		flavor.SetGroupVersionKind(inferpack.InstanceTypeGVK)
 		builder = builder.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.servicesForInstanceType))
 	}
+	// MultiNode readiness comes from the LeaderWorkerSet status, so watch it
+	// (and requeue on group readiness changes) when its API is installed.
+	lwsGVK := schema.GroupVersionKind{Group: "leaderworkerset.x-k8s.io", Version: "v1", Kind: "LeaderWorkerSet"}
+	if _, err := mgr.GetRESTMapper().RESTMapping(lwsGVK.GroupKind(), lwsGVK.Version); err == nil {
+		lws := &unstructured.Unstructured{}
+		lws.SetGroupVersionKind(lwsGVK)
+		builder = builder.Owns(lws)
+	}
 	return builder.Named("inferenceservice").Complete(r)
 }
 

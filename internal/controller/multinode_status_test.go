@@ -17,9 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"fmt"
-	"time"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -115,8 +112,7 @@ func getLeaderWorkerSet(name, namespace string) *unstructured.Unstructured {
 }
 
 // setLeaderWorkerSetReadyGroups writes status.readyReplicas (in groups) and then
-// pokes the InferenceService, whose controller does not watch the LWS, so the
-// new value is observed immediately.
+// relies on the controller's LeaderWorkerSet watch to observe it (no manual poke).
 func setLeaderWorkerSetReadyGroups(name, namespace string, groups int64) {
 	Eventually(func() error {
 		lws := &unstructured.Unstructured{}
@@ -128,17 +124,5 @@ func setLeaderWorkerSetReadyGroups(name, namespace string, groups int64) {
 			return err
 		}
 		return k8sClient.Status().Update(ctx, lws)
-	}, testTimeout, testInterval).Should(Succeed())
-
-	Eventually(func() error {
-		var cur v1.InferenceService
-		if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, &cur); err != nil {
-			return err
-		}
-		if cur.Annotations == nil {
-			cur.Annotations = map[string]string{}
-		}
-		cur.Annotations["test.infersvc.dev/reconcile"] = fmt.Sprintf("%d", time.Now().UnixNano())
-		return k8sClient.Update(ctx, &cur)
 	}, testTimeout, testInterval).Should(Succeed())
 }
