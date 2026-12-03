@@ -18,17 +18,131 @@ package controller
 
 import (
 	"context"
+	"sync"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/dynamic"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
+
+// ownerState is one observed revision of a companion, as seen by a watcher.
+type ownerState struct {
+	resourceVersion string
+	owners          int
+	controlled      bool
+	hasLegacyLabel  bool
+}
+
+var _ = Describe("legacy companion adoption never leaves an ownerless window", func() {
+	It("keeps at least one ownerReference on every observed revision while adopting", func() {
+		const name = "adopt-no-window-41"
+		svc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
+
+		// Legacy projection: a non-controller ownerReference to the same UID plus
+		// kubeport labels and annotation, as written by the platform gateway.
+		legacy := &v1.ModelRoute{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					"kubeport.scclabs.dev/managed-by":  "kp-apiserver",
+					"kubeport.scclabs.dev/parent-kind": "InferenceService",
+					"kubeport.scclabs.dev/parent-name": name,
+				},
+				Annotations: map[string]string{"kubeport.scclabs.dev/parent-generation": "1"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: v1.GroupVersion.String(),
+					Kind:       "InferenceService",
+					Name:       name,
+					UID:        svc.UID,
+				}},
+			},
+			Spec: v1.ModelRouteSpec{
+				ModelName:  "legacy",
+				Visibility: v1.RouteVisibilityTenantPrivate,
+				Backends:   []v1.RouteBackend{{ServiceRef: v1.ObjectRef{Name: name}, Weight: 100}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, legacy)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, legacy) })
+
+		// Watch the object through the API server, so every revision the adoption
+		// writes is recorded, not only the final state.
+		dyn, err := dynamic.NewForConfig(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		DeferCleanup(stopWatch)
+		w, err := dyn.Resource(v1.GroupVersion.WithResource("modelroutes")).Namespace("default").
+			Watch(watchCtx, metav1.ListOptions{FieldSelector: "metadata.name=" + name})
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(w.Stop)
+
+		var mu sync.Mutex
+		var states []ownerState
+		go func() {
+			for ev := range w.ResultChan() {
+				if ev.Type != watch.Added && ev.Type != watch.Modified {
+					continue
+				}
+				u, ok := ev.Object.(*unstructured.Unstructured)
+				if !ok {
+					continue
+				}
+				st := ownerState{
+					resourceVersion: u.GetResourceVersion(),
+					owners:          len(u.GetOwnerReferences()),
+				}
+				for _, ref := range u.GetOwnerReferences() {
+					if ref.UID == svc.UID && ref.Controller != nil && *ref.Controller {
+						st.controlled = true
+					}
+				}
+				_, st.hasLegacyLabel = u.GetLabels()["kubeport.scclabs.dev/parent-name"]
+				mu.Lock()
+				states = append(states, st)
+				mu.Unlock()
+			}
+		}()
+
+		// Enabling routing makes the live InferenceService controller adopt the
+		// legacy ModelRoute through adoptLegacyCompanion.
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &cur)).To(Succeed())
+			cur.Spec.Routing = &v1.InferRoutingSpec{ModelName: "adopted"}
+			g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
+		}, testTimeout, testInterval).Should(Succeed())
+
+		Eventually(func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(states) > 0 && states[len(states)-1].controlled && !states[len(states)-1].hasLegacyLabel
+		}, testTimeout, testInterval).Should(BeTrue())
+
+		mu.Lock()
+		defer mu.Unlock()
+		Expect(states[0].owners).To(Equal(1), "the watch must start from the legacy state")
+		Expect(states[0].controlled).To(BeFalse())
+		for _, st := range states {
+			Expect(st.owners).To(BeNumerically(">=", 1),
+				"ModelRoute revision %s has no ownerReferences during adoption", st.resourceVersion)
+		}
+	})
+})
 
 var _ = Describe("companion adoption keeps the operator's own controller reference", func() {
 	It("does not drop or rewrite a companion already controlled by this service", func() {

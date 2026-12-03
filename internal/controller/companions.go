@@ -90,8 +90,13 @@ func (r *InferenceServiceReconciler) applyCompanion(ctx context.Context, svc *v1
 // adoptLegacyCompanion converts a companion projected by the platform gateway
 // into an operator-owned object. Such objects carry a non-controller
 // ownerReference to the same parent and kubeport ownership labels. Kubernetes
-// rejects two owner references to the same UID, so the stale entry (and the
-// legacy labels) must be removed before the controller reference is set.
+// rejects two owner references to the same UID, so the stale entry must be
+// removed before the controller reference is set.
+//
+// The stale entry is replaced by the controller reference in the same patch,
+// so the object never becomes visible without an owner. The optimistic lock
+// keeps a concurrent writer's ownerReferences from being overwritten by the
+// wholesale list replacement of a merge patch.
 func (r *InferenceServiceReconciler) adoptLegacyCompanion(ctx context.Context, svc *v1.InferenceService, rendered client.Object) error {
 	existing := rendered.DeepCopyObject().(client.Object)
 	err := r.Get(ctx, client.ObjectKeyFromObject(rendered), existing)
@@ -114,8 +119,15 @@ func (r *InferenceServiceReconciler) adoptLegacyCompanion(ctx context.Context, s
 		}
 		kept = append(kept, ref)
 	}
-	if len(kept) != len(refs) {
+	staleDropped := len(kept) != len(refs)
+	if staleDropped {
 		existing.SetOwnerReferences(kept)
+		// Re-add the controller reference in this same write. Dropping the stale
+		// entry alone would leave the object ownerless until the server-side
+		// apply that follows.
+		if err := controllerutil.SetControllerReference(svc, existing, r.Scheme); err != nil {
+			return err
+		}
 	}
 
 	labels := existing.GetLabels()
@@ -134,7 +146,7 @@ func (r *InferenceServiceReconciler) adoptLegacyCompanion(ctx context.Context, s
 	if equality.Semantic.DeepEqual(before, existing) {
 		return nil
 	}
-	return r.Patch(ctx, existing, client.MergeFrom(before))
+	return r.Patch(ctx, existing, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
 // deleteCompanion removes a companion the service no longer declares. Only
