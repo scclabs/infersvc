@@ -23,6 +23,7 @@ import (
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
@@ -48,10 +50,15 @@ func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	var binding v1.LoRABinding
 	if err := r.Get(ctx, req.NamespacedName, &binding); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		// A deleted binding can no longer be read, so its target base is unknown.
+		log.V(1).Info("Resyncing base LoRA ConfigMaps after LoRABinding removal", "name", req.Name)
+		return ctrl.Result{}, r.resyncAllBases(ctx)
 	}
 	if !binding.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.resyncAllBases(ctx)
 	}
 
 	binding.Status.ObservedGeneration = binding.Generation
@@ -161,6 +168,27 @@ func checkAdapterRank(art *unstructured.Unstructured, baseSvc *v1.InferenceServi
 	return nil
 }
 
+// resyncAllBases re-renders adapters.json for every SharedMultiLoRA base. It is
+// used when a binding is gone, because the removed object no longer records
+// which base it targeted. The apply is idempotent, and the InferenceService
+// list is served from the informer cache, so recomputing all bases is cheap.
+func (r *LoRABindingReconciler) resyncAllBases(ctx context.Context) error {
+	list := &v1.InferenceServiceList{}
+	if err := r.List(ctx, list); err != nil {
+		return err
+	}
+	for i := range list.Items {
+		base := &list.Items[i]
+		if base.Spec.PoolMode != v1.PoolModeSharedMultiLoRA || base.Spec.MultiLoRA == nil || !base.Spec.MultiLoRA.Enabled {
+			continue
+		}
+		if err := r.syncLoRAConfigMap(ctx, base); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *LoRABindingReconciler) syncLoRAConfigMap(ctx context.Context, baseSvc *v1.InferenceService) error {
 	list := &v1.LoRABindingList{}
 	if err := r.List(ctx, list); err != nil {
@@ -169,6 +197,9 @@ func (r *LoRABindingReconciler) syncLoRAConfigMap(ctx context.Context, baseSvc *
 	var models []string
 	for i := range list.Items {
 		b := &list.Items[i]
+		if !b.DeletionTimestamp.IsZero() {
+			continue
+		}
 		ns := b.Spec.TargetBaseServiceRef.Namespace
 		if ns == "" {
 			ns = b.Namespace
@@ -189,6 +220,9 @@ func (r *LoRABindingReconciler) syncLoRAConfigMap(ctx context.Context, baseSvc *
 			},
 		},
 		Data: map[string]string{"adapters.json": string(raw)},
+	}
+	if err := controllerutil.SetControllerReference(baseSvc, cm, r.Scheme); err != nil {
+		return err
 	}
 	return serverSideApply(ctx, r.Client, cm)
 }
