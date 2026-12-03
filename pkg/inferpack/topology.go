@@ -354,6 +354,9 @@ func BuildWorkerPodTemplate(
 	if role != roleServing {
 		labels[v1.LabelRole] = role
 	}
+	if servesUserTraffic(role) {
+		labels[v1.LabelServing] = v1.LabelServingValue
+	}
 
 	cpuQty := parseQty(res.CPU, "8")
 	memQty := parseQty(res.Memory, "32Gi")
@@ -484,6 +487,17 @@ func BuildWorkerPodTemplate(
 			Annotations: propagatedAnnotations(svc),
 		},
 		Spec: podSpec,
+	}
+}
+
+// servesUserTraffic reports whether Pods of role are selected by the user-facing Service and
+// InferencePool. Canary is excluded so it stays out of the primary Service, and EPP never serves.
+func servesUserTraffic(role string) bool {
+	switch role {
+	case roleServing, rolePrefill, roleDecode:
+		return true
+	default:
+		return false
 	}
 }
 
