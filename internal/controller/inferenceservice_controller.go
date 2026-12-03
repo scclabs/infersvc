@@ -104,8 +104,10 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	svc.Status.EPPServiceEndpoint = inferpack.EPPServiceEndpoint(&svc)
 	svc.Status.CurrentRevision = inferpack.RevisionHash(&svc)
 
-	desiredReplicas := inferpack.ComputeDesiredReplicas(&svc)
-	svc.Status.DesiredReplicas = desiredReplicas
+	// Status and metering count Pods, not workload replicas: a MultiNode
+	// LeaderWorkerSet replica is a whole group of Pods (#64).
+	desiredPods := inferpack.ComputeDesiredPods(&svc)
+	svc.Status.DesiredReplicas = desiredPods
 
 	topo := inferpack.EffectiveTopology(svc.Spec.Topology)
 	// A service that has never started must not hold GPUs while its model is
@@ -148,7 +150,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	svc.Status.ActiveLoRABindings = activeLoRAs
 	svc.Status.ReadyReplicas = readyReplicas
 
-	r.updateServiceStatus(&svc, poolApplied, poolErr, cacheReady, hasWorkloads, cacheMsg, readyReplicas, desiredReplicas, now)
+	r.updateServiceStatus(&svc, poolApplied, poolErr, cacheReady, hasWorkloads, cacheMsg, readyReplicas, desiredPods, now)
 
 	if !equalServiceStatus(origStatus, &svc.Status) {
 		if err := r.Status().Update(ctx, &svc); err != nil {
@@ -174,10 +176,19 @@ func (r *InferenceServiceReconciler) reconcileWorkloads(
 		if err != nil {
 			return 0, err
 		}
-		if _, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, lws); err != nil {
+		applied, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, lws)
+		if err != nil {
 			return 0, err
 		}
-		return 0, nil
+		if !applied {
+			return 0, nil
+		}
+		groups, err := r.leaderWorkerSetReadyGroups(ctx, lws)
+		if err != nil {
+			return 0, err
+		}
+		// LeaderWorkerSet counts ready groups; status and billing count Pods.
+		return groups * inferpack.LeaderWorkerGroupSize(svc), nil
 	}
 
 	var readyReplicas int32
@@ -285,6 +296,34 @@ func (r *InferenceServiceReconciler) applyHPAFallback(ctx context.Context, svc *
 	return serverSideApply(ctx, r.Client, hpa)
 }
 
+// leaderWorkerSetReadyGroups reads the applied LeaderWorkerSet's
+// .status.readyReplicas, which counts groups ("number of groups that are in ready
+// state"), not Pods. The direct reader bypasses the informer cache so a value
+// written right after apply is observed.
+func (r *InferenceServiceReconciler) leaderWorkerSetReadyGroups(
+	ctx context.Context,
+	lws *unstructured.Unstructured,
+) (int32, error) {
+	cur := &unstructured.Unstructured{}
+	cur.SetGroupVersionKind(lws.GroupVersionKind())
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(lws), cur); err != nil {
+		// An LWS that disappeared between apply and read has no ready groups yet.
+		if isCRDNotInstalled(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	groups, _, err := unstructured.NestedInt64(cur.Object, "status", "readyReplicas")
+	if err != nil {
+		return 0, err
+	}
+	return int32(groups), nil
+}
+
 // hasServingWorkloads reports whether the workloads this service renders already
 // exist. A service without them has never started; one with them is running and
 // must keep being reconciled and billed while its ModelCache is not Ready.
@@ -329,7 +368,7 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	poolErr error,
 	cacheReady, hasWorkloads bool,
 	cacheMsg string,
-	readyReplicas, desiredReplicas int32,
+	readyReplicas, desiredPods int32,
 	now time.Time,
 ) {
 	billReplicas := readyReplicas
@@ -337,8 +376,8 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 		// Nothing is serving while stopped, or while warming with no workload yet;
 		// do not bill the desired count.
 		billReplicas = 0
-	} else if billReplicas == 0 && desiredReplicas > 0 {
-		billReplicas = desiredReplicas
+	} else if billReplicas == 0 && desiredPods > 0 {
+		billReplicas = desiredPods
 	}
 	svc.Status.Segments = inferpack.SyncBillingSegments(
 		svc.Status.Segments, billReplicas, svc.Spec.PricePerReplicaHour, metav1.NewTime(now))
@@ -350,7 +389,7 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	case !cacheReady:
 		svc.Status.Phase = v1.ServicePhaseWarmingCache
 		svc.Status.Message = cacheMsg
-	case readyReplicas >= desiredReplicas && desiredReplicas > 0:
+	case readyReplicas >= desiredPods && desiredPods > 0:
 		svc.Status.Phase = v1.ServicePhaseReady
 		svc.Status.Message = ""
 	default:

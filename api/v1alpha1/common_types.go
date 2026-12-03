@@ -31,6 +31,12 @@ const (
 	LabelQueueName = "kueue.x-k8s.io/queue-name"
 	// LabelManagedBy identifies Kubernetes objects managed by InferSvc.
 	LabelManagedBy = "app.kubernetes.io/managed-by"
+	// LabelAppName is the standard Kubernetes application name label. Metering reads
+	// it together with LabelAppComponent to attribute Pods to their InferenceService.
+	LabelAppName = "app.kubernetes.io/name"
+	// LabelAppComponent is the standard Kubernetes component label; its value is the
+	// serving role ("serving", "prefill", "decode", "epp").
+	LabelAppComponent = "app.kubernetes.io/component"
 	// ManagedBy is the LabelManagedBy value written by InferSvc controllers.
 	ManagedBy = "infersvc"
 	// LabelService links workloads, Services, and EPP objects back to their InferenceService.

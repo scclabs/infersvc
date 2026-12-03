@@ -279,6 +279,151 @@ func lwsPodSpec(t *testing.T, lws *unstructured.Unstructured, template string) m
 	return spec
 }
 
+// status reports serving Pod counts, so MultiNode must multiply groups by the
+// LeaderWorkerSet group size while the LWS spec keeps the group count (#64).
+func TestComputeDesiredPodsCountsPods(t *testing.T) {
+	minRep := int32(3)
+	tests := []struct {
+		name   string
+		mutate func(*v1.InferenceService)
+		want   int32
+	}{
+		{
+			name: "single node keeps replicas",
+			mutate: func(svc *v1.InferenceService) {
+				svc.Spec.Autoscaling = nil
+				svc.Spec.Topology.Mode = v1.TopologySingleNode
+				svc.Spec.Topology.Replicas = 2
+			},
+			want: 2,
+		},
+		{
+			name: "single node honors autoscaling minimum",
+			mutate: func(svc *v1.InferenceService) {
+				svc.Spec.Topology.Mode = v1.TopologySingleNode
+				svc.Spec.Topology.Replicas = 1
+				svc.Spec.Autoscaling = &v1.AutoscalingSpec{MinReplicas: &minRep, MaxReplicas: 6}
+			},
+			want: 3,
+		},
+		{
+			name: "multi node multiplies groups by pipeline parallel size",
+			mutate: func(svc *v1.InferenceService) {
+				svc.Spec.Autoscaling = nil
+				svc.Spec.Topology.Mode = v1.TopologyMultiNode
+				svc.Spec.Topology.Replicas = 2
+				svc.Spec.Topology.PipelineParallelSize = 3
+			},
+			want: 6,
+		},
+		{
+			name: "multi node defaults to leader plus one worker",
+			mutate: func(svc *v1.InferenceService) {
+				svc.Spec.Autoscaling = nil
+				svc.Spec.Topology.Mode = v1.TopologyMultiNode
+				svc.Spec.Topology.Replicas = 2
+				svc.Spec.Topology.PipelineParallelSize = 0
+			},
+			want: 4,
+		},
+		{
+			name: "disaggregated sums both pools",
+			mutate: func(svc *v1.InferenceService) {
+				svc.Spec.Topology.Mode = v1.TopologyDisaggregated
+				svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 2}
+				svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 3}
+			},
+			want: 5,
+		},
+		{
+			name: "stopped multi node has no pods",
+			mutate: func(svc *v1.InferenceService) {
+				svc.Spec.DesiredState = v1.DesiredStateStopped
+				svc.Spec.Topology.Mode = v1.TopologyMultiNode
+				svc.Spec.Topology.Replicas = 2
+				svc.Spec.Topology.PipelineParallelSize = 2
+			},
+			want: 0,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := baseService()
+			tc.mutate(svc)
+			if got := ComputeDesiredPods(svc); got != tc.want {
+				t.Errorf("ComputeDesiredPods() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// The LWS spec.replicas stays in group units and its size must come from the same
+// helper the Pod count uses, so the two units cannot drift apart.
+func TestRenderLeaderWorkerSetKeepsGroupReplicas(t *testing.T) {
+	for _, pp := range []int32{0, 2, 3} {
+		svc := multiNodeService()
+		svc.Spec.Topology.Replicas = 2
+		svc.Spec.Topology.PipelineParallelSize = pp
+		lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
+
+		groups, found, err := unstructured.NestedInt64(lws.Object, "spec", "replicas")
+		if err != nil || !found {
+			t.Fatalf("spec.replicas not found: found=%v err=%v", found, err)
+		}
+		if want := int64(ComputeDesiredReplicas(svc)); groups != want {
+			t.Errorf("pp=%d: spec.replicas = %d, want group count %d", pp, groups, want)
+		}
+		size, found, err := unstructured.NestedInt64(lws.Object, "spec", "leaderWorkerTemplate", "size")
+		if err != nil || !found {
+			t.Fatalf("spec.leaderWorkerTemplate.size not found: found=%v err=%v", found, err)
+		}
+		if want := int64(LeaderWorkerGroupSize(svc)); size != want {
+			t.Errorf("pp=%d: spec.leaderWorkerTemplate.size = %d, want %d", pp, size, want)
+		}
+		if got, want := ComputeDesiredPods(svc), groups*size; got != int32(want) {
+			t.Errorf("pp=%d: ComputeDesiredPods() = %d, want groups*size = %d", pp, got, want)
+		}
+	}
+}
+
+// metering extracts parentRefs from app.kubernetes.io/name + component, so every
+// workload Pod must carry them (#64); selectors stay on the infer.scclabs.dev pair.
+func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
+	svc := baseService()
+	for _, role := range []string{roleServing, roleCanary, rolePrefill, roleDecode, roleEPP} {
+		labels := WorkloadLabels(svc, role)
+		for key, want := range map[string]string{
+			v1.LabelAppName:      svc.Name,
+			v1.LabelAppComponent: role,
+			v1.LabelService:      svc.Name,
+			v1.LabelRole:         role,
+			v1.LabelManagedBy:    v1.ManagedBy,
+			v1.LabelRevision:     RevisionHash(svc),
+		} {
+			if labels[key] != want {
+				t.Errorf("role %s: labels[%s] = %q, want %q", role, key, labels[key], want)
+			}
+		}
+		if labels[v1.LabelWorkspaceName] != svc.Labels[v1.LabelWorkspaceName] {
+			t.Errorf("role %s: workspace label was dropped: %#v", role, labels)
+		}
+	}
+
+	dep := RenderDeployments(svc, ModelMountSpec{})[0]
+	wantSelector := map[string]string{v1.LabelService: svc.Name, v1.LabelRole: roleServing}
+	if !reflect.DeepEqual(dep.Spec.Selector.MatchLabels, wantSelector) {
+		t.Errorf("deployment selector = %#v, want %#v", dep.Spec.Selector.MatchLabels, wantSelector)
+	}
+	for key, want := range WorkloadLabels(svc, roleServing) {
+		if dep.Spec.Template.Labels[key] != want {
+			t.Errorf("pod labels[%s] = %q, want %q", key, dep.Spec.Template.Labels[key], want)
+		}
+	}
+	if dep.Spec.Template.Labels[v1.LabelServing] != v1.LabelServingValue {
+		t.Errorf("pod labels = %#v, want %s=%s", dep.Spec.Template.Labels, v1.LabelServing, v1.LabelServingValue)
+	}
+}
+
 // itemNamed returns the list entry whose "name" field equals want.
 func itemNamed(t *testing.T, raw any, want string) map[string]any {
 	t.Helper()
