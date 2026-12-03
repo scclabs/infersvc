@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
@@ -278,26 +279,26 @@ func renderSingleDeployment(
 }
 
 // RenderLeaderWorkerSet builds a leaderworkerset.x-k8s.io/v1 object for MultiNode serving.
-func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) *unstructured.Unstructured {
+func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) (*unstructured.Unstructured, error) {
 	replicas := int64(ComputeDesiredReplicas(svc))
 	pp := max(svc.Spec.Topology.PipelineParallelSize, 1)
 	groupSize := max(int64(pp), 2)
 	tp := max(svc.Spec.Topology.TensorParallelSize, 1)
 
-	podTmpl := BuildWorkerPodTemplate(svc, roleServing, tp, pp, svc.Spec.Topology.ResourcesPerWorker, mount, true)
-	leaderSpec := map[string]any{
-		fieldMetadata: map[string]any{fieldLabels: podTmpl.Labels},
-		fieldSpec:     podSpecToMap(podTmpl.Spec),
+	leaderTmpl := BuildWorkerPodTemplate(svc, roleServing, tp, pp, svc.Spec.Topology.ResourcesPerWorker, mount, true)
+	leaderSpec, err := podTemplateToMap(leaderTmpl)
+	if err != nil {
+		return nil, fmt.Errorf("convert LeaderWorkerSet leader template: %w", err)
 	}
 	// Only the leader exposes the HTTP serving port, so only it carries HTTP probes.
-	workerPod := podTmpl.Spec.DeepCopy()
-	for i := range workerPod.Containers {
-		workerPod.Containers[i].ReadinessProbe = nil
-		workerPod.Containers[i].StartupProbe = nil
+	workerTmpl := leaderTmpl.DeepCopy()
+	for i := range workerTmpl.Spec.Containers {
+		workerTmpl.Spec.Containers[i].ReadinessProbe = nil
+		workerTmpl.Spec.Containers[i].StartupProbe = nil
 	}
-	workerSpec := map[string]any{
-		fieldMetadata: map[string]any{fieldLabels: podTmpl.Labels},
-		fieldSpec:     podSpecToMap(*workerPod),
+	workerSpec, err := podTemplateToMap(*workerTmpl)
+	if err != nil {
+		return nil, fmt.Errorf("convert LeaderWorkerSet worker template: %w", err)
 	}
 
 	return newNamespacedUnstructured(
@@ -315,30 +316,21 @@ func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) *unst
 				"workerTemplate": workerSpec,
 			},
 		},
-	)
+	), nil
 }
 
-func podSpecToMap(spec corev1.PodSpec) map[string]any {
-	containers := make([]any, 0, len(spec.Containers))
-	for _, c := range spec.Containers {
-		m := map[string]any{
-			fieldName: c.Name,
-			"image":   c.Image,
-			"args":    c.Args,
-		}
-		if c.ReadinessProbe != nil {
-			m["readinessProbe"] = probeToMap(c.ReadinessProbe)
-		}
-		if c.StartupProbe != nil {
-			m["startupProbe"] = probeToMap(c.StartupProbe)
-		}
-		containers = append(containers, m)
+// podTemplateToMap converts a complete PodTemplateSpec (metadata and spec) into the
+// unstructured form LeaderWorkerSet templates take. The converter covers every field of
+// the typed API, so PodSpec fields need no hand-written mapping here.
+func podTemplateToMap(tmpl corev1.PodTemplateSpec) (map[string]any, error) {
+	out, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&tmpl)
+	if err != nil {
+		return nil, err
 	}
-	return map[string]any{
-		"restartPolicy": corev1.RestartPolicyAlways,
-		"hostNetwork":   spec.HostNetwork,
-		"containers":    containers,
-	}
+	// A zero metav1.Time converts to creationTimestamp: null, which server-side apply
+	// would otherwise send on every reconcile.
+	unstructured.RemoveNestedField(out, fieldMetadata, "creationTimestamp")
+	return out, nil
 }
 
 // BuildWorkerPodTemplate constructs the PodTemplateSpec for inference engine pods.
