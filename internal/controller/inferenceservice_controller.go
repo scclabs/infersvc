@@ -55,6 +55,9 @@ type InferenceServiceReconciler struct {
 // +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices/finalizers;lorabindings/finalizers;rolloutchannels/finalizers;modelroutes/finalizers;tokenratelimitpolicies/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferenceobjectives;inferencemodelrewrites,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods;persistentvolumeclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch;create;update;patch;delete
@@ -215,6 +218,20 @@ func (r *InferenceServiceReconciler) reconcileEPPAndAutoscaling(
 	}
 	if err := serverSideApply(ctx, r.Client, servingSvc); err != nil {
 		return false, nil, err
+	}
+
+	// The EPP runs as its own ServiceAccount with a namespaced read-only Role (#49). Apply
+	// them before the Deployment that references the ServiceAccount.
+	eppSA := inferpack.RenderEPPServiceAccount(svc)
+	eppRole := inferpack.RenderEPPRole(svc)
+	eppRB := inferpack.RenderEPPRoleBinding(svc)
+	for _, obj := range []client.Object{eppSA, eppRole, eppRB} {
+		if err := controllerutil.SetControllerReference(svc, obj, r.Scheme); err != nil {
+			return false, nil, err
+		}
+		if err := serverSideApply(ctx, r.Client, obj); err != nil {
+			return false, nil, err
+		}
 	}
 
 	eppDep := inferpack.RenderEPPDeployment(svc)

@@ -29,7 +29,7 @@
     - 未实现「请求」：`ModelCache` 由 ModelHub 侧创建，本算子 RBAC 仅有 `get;list;watch`（`inferenceservice_controller.go` 的 `+kubebuilder:rbac` 标记），不创建 `ModelCache`。
     - 与目标不符（待验证运行时行为）：`Reconcile` 在 `cacheReady == false` 时仍调用 `reconcileWorkloads` 渲染 Deployment；`updateServiceStatus` 在 `readyReplicas == 0` 时以 `desiredReplicas` 记账，预热期并不会停止计费。需单独开 issue 处理。
   - [ ] 自动编译生成 `Deployment`（含 `/dev/shm`、`startupProbe`、只读 CAS `subPath` 挂载）、GAIE `InferencePool` 与 `llm-d` `EPP`
-    - 部分实现：`/dev/shm` 挂载（`pkg/inferpack/topology.go`，`DefaultShmVolumeName`）、只读 `subPath` 模型挂载（同文件，`ReadOnly: true` + `SubPath`）、`InferencePool`（`pkg/inferpack/llmd.go`，`inference.networking.k8s.io/v1alpha2`）与 EPP Deployment（`RenderEPPDeployment`）均已渲染。
+    - 部分实现：`/dev/shm` 挂载（`pkg/inferpack/topology.go`，`DefaultShmVolumeName`）、只读 `subPath` 模型挂载（同文件，`ReadOnly: true` + `SubPath`）、`InferencePool`（`pkg/inferpack/llmd.go`，`inference.networking.k8s.io/v1`）、EPP Deployment（`RenderEPPDeployment`，`epp:v1.5.0`，kebab-case `--` 参数）及其 ServiceAccount/Role/RoleBinding（`RenderEPPRole` 等，只读）均已渲染。
     - 未实现：vLLM 容器未渲染 `startupProbe`（全仓库无 `StartupProbe` 渲染；仅有 manager 自身的 liveness/readiness）。
   - [x] 实现 `Running` ↔ `Stopped` 生命周期及与 `TrainJob` 对齐的 `status.segments[]` 实例计费段记录（`DesiredStateRunning/Stopped`，`api/v1alpha1/inferenceservice_types.go`；`SyncBillingSegments`，`pkg/inferpack/segments.go`；写入 `status.segments`，`updateServiceStatus`）。注：与 `TrainJob` 的对齐字段待验证，仓库内无 `TrainJob` 代码。
 - [ ] 集群基准压测：使用 `guidellm` 对比验证 `llm-d` EPP 路由相比原生 Service 轮询在长短混合流量下的 P95 TTFT 收益（#12）—— 仓库内无压测脚本或结果，未完成。

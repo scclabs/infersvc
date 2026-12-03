@@ -21,6 +21,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -80,7 +81,68 @@ func RenderServingService(svc *v1.InferenceService) *corev1.Service {
 	}
 }
 
+// RenderEPPServiceAccount returns the dedicated ServiceAccount the Endpoint Picker runs as.
+// It is not the namespace default, so the read-only Role below does not leak to other pods.
+func RenderEPPServiceAccount(svc *v1.InferenceService) *corev1.ServiceAccount {
+	return &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      EPPName(svc.Name),
+			Namespace: svc.Namespace,
+			Labels:    WorkloadLabels(svc, roleEPP),
+		},
+	}
+}
+
+// RenderEPPRole grants the Endpoint Picker read-only access in its own namespace:
+//   - inferencepools: the pool it serves (the cache is field-selected to that name);
+//   - pods: model server endpoints to route to;
+//   - inferenceobjectives / inferencemodelrewrites (inference.networking.x-k8s.io): the EPP
+//     watches these whenever the CRDs are discovered, and a missing grant would stall its
+//     cache sync, so they are granted read-only up front.
+func RenderEPPRole(svc *v1.InferenceService) *rbacv1.Role {
+	readOnly := []string{"get", "list", "watch"}
+	return &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      EPPName(svc.Name),
+			Namespace: svc.Namespace,
+			Labels:    WorkloadLabels(svc, roleEPP),
+		},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{InferencePoolGroup}, Resources: []string{"inferencepools"}, Verbs: readOnly},
+			{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: readOnly},
+			{
+				APIGroups: []string{"inference.networking.x-k8s.io"},
+				Resources: []string{"inferenceobjectives", "inferencemodelrewrites"},
+				Verbs:     readOnly,
+			},
+		},
+	}
+}
+
+// RenderEPPRoleBinding binds the Endpoint Picker ServiceAccount to RenderEPPRole.
+func RenderEPPRoleBinding(svc *v1.InferenceService) *rbacv1.RoleBinding {
+	return &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      EPPName(svc.Name),
+			Namespace: svc.Namespace,
+			Labels:    WorkloadLabels(svc, roleEPP),
+		},
+		Subjects: []rbacv1.Subject{{
+			Kind:      rbacv1.ServiceAccountKind,
+			Name:      EPPName(svc.Name),
+			Namespace: svc.Namespace,
+		}},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "Role",
+			Name:     EPPName(svc.Name),
+		},
+	}
+}
+
 // RenderEPPDeployment renders the llm-d Endpoint Picker Deployment for an InferenceService.
+// Flags follow cmd/epp/runner (v1.5.0), which parses with pflag: long options must use "--"
+// because pflag rejects single-dash long names such as "-pool-name" (unknown shorthand flag).
 func RenderEPPDeployment(svc *v1.InferenceService) *appsv1.Deployment {
 	eppName := EPPName(svc.Name)
 	eppImg := svc.Spec.RoutingAndCache.EPPImage
@@ -110,20 +172,26 @@ func RenderEPPDeployment(svc *v1.InferenceService) *appsv1.Deployment {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
+					ServiceAccountName: EPPName(svc.Name),
 					Containers: []corev1.Container{{
 						Name:  "epp",
 						Image: eppImg,
 						Args: []string{
-							// Flag names follow the DefaultEPPImage (epp:v0.3.0) Usage: single-dash, camelCase.
-							"-poolName=" + InferencePoolName(svc.Name),
-							"-poolNamespace=" + svc.Namespace,
-							"-grpcPort=" + fmt.Sprintf("%d", DefaultEPPPort),
+							"--pool-name=" + InferencePoolName(svc.Name),
+							"--pool-namespace=" + svc.Namespace,
+							"--pool-group=" + InferencePoolGroup,
+							fmt.Sprintf("--grpc-port=%d", DefaultEPPPort),
+							fmt.Sprintf("--grpc-health-port=%d", DefaultEPPHealthPort),
+							// Mirror the upstream chart defaults when Prometheus auth and tracing
+							// are not configured: the metrics endpoint is not authenticated via
+							// TokenReview (no cluster-scoped RBAC is granted), and no OTLP exporter.
+							"--metrics-endpoint-auth=false",
+							"--tracing=false",
 						},
-						Ports: []corev1.ContainerPort{{
-							Name:          "grpc",
-							ContainerPort: DefaultEPPPort,
-							Protocol:      corev1.ProtocolTCP,
-						}},
+						Ports: []corev1.ContainerPort{
+							{Name: "grpc", ContainerPort: DefaultEPPPort, Protocol: corev1.ProtocolTCP},
+							{Name: "grpc-health", ContainerPort: DefaultEPPHealthPort, Protocol: corev1.ProtocolTCP},
+						},
 					}},
 				},
 			},

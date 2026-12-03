@@ -43,8 +43,15 @@ const (
 	DefaultServingPort = int32(8000)
 	// DefaultEPPPort is the gRPC ExtProc port exposed by llm-d Endpoint Picker.
 	DefaultEPPPort = int32(9002)
-	// DefaultEPPImage is used when RoutingAndCacheSpec.EPPImage is omitted.
-	DefaultEPPImage = "registry.k8s.io/gateway-api-inference-extension/epp:v0.3.0"
+	// DefaultEPPHealthPort is the gRPC health-check port of the Endpoint Picker (upstream default).
+	DefaultEPPHealthPort = int32(9003)
+	// DefaultEPPImage is used when RoutingAndCacheSpec.EPPImage is omitted. v1.5.0 is the newest
+	// epp image tag that serves inference.networking.k8s.io/v1 InferencePools (its runner takes
+	// kebab-case flags) and whose InferencePool schema matches the v1.6.2 CRD in testdata. The
+	// lwepp image of v1.6.x is a round-robin reference implementation, so it is not used here.
+	DefaultEPPImage = "registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0"
+	// InferencePoolGroup is the API group of the InferencePool the Endpoint Picker watches.
+	InferencePoolGroup = "inference.networking.k8s.io"
 	// DefaultModelMountPath is where model weights appear in engine containers.
 	DefaultModelMountPath = "/models"
 	// DefaultShmVolumeName is the shared memory volume name.

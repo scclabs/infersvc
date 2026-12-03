@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -102,6 +103,16 @@ var _ = Describe("InferSvc controllers", func() {
 		var eppSvc corev1.Service
 		Eventually(func() error {
 			return k8sClient.Get(ctx, types.NamespacedName{Name: inferpack.EPPName(svc.Name), Namespace: svc.Namespace}, &eppSvc)
+		}, testTimeout, testInterval).Should(Succeed())
+
+		// EPP runs as its own ServiceAccount bound to a namespaced read-only Role (#49).
+		var eppSA corev1.ServiceAccount
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: inferpack.EPPName(svc.Name), Namespace: svc.Namespace}, &eppSA)
+		}, testTimeout, testInterval).Should(Succeed())
+		var eppRole rbacv1.Role
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: inferpack.EPPName(svc.Name), Namespace: svc.Namespace}, &eppRole)
 		}, testTimeout, testInterval).Should(Succeed())
 
 		var hpa autoscalingv2.HorizontalPodAutoscaler
