@@ -282,9 +282,15 @@ func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) *unst
 		fieldMetadata: map[string]any{fieldLabels: podTmpl.Labels},
 		fieldSpec:     podSpecToMap(podTmpl.Spec),
 	}
+	// Only the leader exposes the HTTP serving port, so only it carries HTTP probes.
+	workerPod := podTmpl.Spec.DeepCopy()
+	for i := range workerPod.Containers {
+		workerPod.Containers[i].ReadinessProbe = nil
+		workerPod.Containers[i].StartupProbe = nil
+	}
 	workerSpec := map[string]any{
 		fieldMetadata: map[string]any{fieldLabels: podTmpl.Labels},
-		fieldSpec:     podSpecToMap(podTmpl.Spec),
+		fieldSpec:     podSpecToMap(*workerPod),
 	}
 
 	return newNamespacedUnstructured(
@@ -308,11 +314,18 @@ func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) *unst
 func podSpecToMap(spec corev1.PodSpec) map[string]any {
 	containers := make([]any, 0, len(spec.Containers))
 	for _, c := range spec.Containers {
-		containers = append(containers, map[string]any{
+		m := map[string]any{
 			fieldName: c.Name,
 			"image":   c.Image,
 			"args":    c.Args,
-		})
+		}
+		if c.ReadinessProbe != nil {
+			m["readinessProbe"] = probeToMap(c.ReadinessProbe)
+		}
+		if c.StartupProbe != nil {
+			m["startupProbe"] = probeToMap(c.StartupProbe)
+		}
+		containers = append(containers, m)
 	}
 	return map[string]any{
 		"restartPolicy": corev1.RestartPolicyAlways,
@@ -435,16 +448,19 @@ func BuildWorkerPodTemplate(
 		})
 	}
 
+	readiness, startup := engineHTTPProbes(svc)
 	podSpec := corev1.PodSpec{
 		ImagePullSecrets: svc.Spec.Engine.ImagePullSecrets,
 		Containers: []corev1.Container{{
-			Name:         "engine",
-			Image:        svc.Spec.Engine.Image,
-			Args:         EngineArgs(svc, mountPath, tp, pp),
-			Ports:        ports,
-			Env:          env,
-			Resources:    corev1.ResourceRequirements{Requests: requests, Limits: limits},
-			VolumeMounts: mounts,
+			Name:           "engine",
+			Image:          svc.Spec.Engine.Image,
+			Args:           EngineArgs(svc, mountPath, tp, pp),
+			Ports:          ports,
+			Env:            env,
+			Resources:      corev1.ResourceRequirements{Requests: requests, Limits: limits},
+			VolumeMounts:   mounts,
+			ReadinessProbe: readiness,
+			StartupProbe:   startup,
 		}},
 		Volumes: volumes,
 	}
