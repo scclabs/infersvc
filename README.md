@@ -1,97 +1,415 @@
-# InferSvc
+# infersvc
 
-面向训推一体平台的 Kubernetes 分布式大模型推理与 MaaS 计量限速 Operator（API Group：`infer.scclabs.dev/v1alpha1`）。
+`infersvc` 是面向 Kubernetes 集群的分布式大模型推理与服务编排 Operator（API 组 `infer.scclabs.dev/v1alpha1`）。它基于 Gateway API / `llm-d`（Gateway API Inference Extension）与 `LeaderWorkerSet` 编排推理工作负载，向上对接 `ModelHub`（`modelhub.scclabs.dev/v1alpha1`）与 `Workspace`（`workspace.scclabs.dev/v1alpha1`）。
 
-InferSvc 以 CNCF **`llm-d`（Gateway API Inference Extension）** 与 **Envoy AI Gateway** 为执行和数据面底座，向上对接 [`ModelHub`](https://github.com/scclabs/modelhub)（模型注册与预热中心）与 [`TrainJob`](https://github.com/scclabs/trainjob)（训练与强化学习平台），在同一套云原生架构中同时支撑两大核心业务场景：
+本文件是唯一的文档来源：架构、安装、CRD 字段、编排机制、运维与开发流程都在这里。
 
-1. **租户自选模型部署与训推/强化学习（RL）闭环联动**：租户无需理解 `InferencePool`、`EPP`、`LeaderWorkerSet` 或 PD 分离细节，即可一键将 `ModelHub` 中的基座或微调产物部署为**独占推理池**或挂载至**共享基座动态 Multi-LoRA 池**；同时提供面向强化学习（GRPO / PPO / Agentic RL）在线采样的 **RDMA/NIXL 秒级权重热同步与 KV Cache 原子刷新通道**。
-2. **平台公共 MaaS 模型服务与按用户 Token 精准计量限速**：通过与 `llm-d` 共用单层 Envoy 数据面的统一北向网关，对外提供兼容 OpenAI 规范的模型服务，支持用户级 **RPM / TPM / 最大并发流双阶段限速**、优先级映射（联动 `llm-d` EPP 公平队列）、流式 `include_usage` 强制注入与**客户端中途断流兜底计费**。
+## 目录
 
-> 状态：**M1 核心 Operator 实现阶段**（已实现 `infer.scclabs.dev/v1alpha1` 五大 CRD、Topology/llm-d/Gateway 编译器 `pkg/inferpack`、五大控制器、envtest 集成测试与 Helm Chart `charts/infersvc`）。
+- [1. 概览](#1-概览)
+- [2. 架构](#2-架构)
+- [3. 安装与升级](#3-安装与升级)
+  - [3.1 前置条件](#31-前置条件)
+  - [3.2 Helm 安装](#32-helm-安装)
+  - [3.3 Chart 与 Manager 参数](#33-chart-与-manager-参数)
+  - [3.4 本地开发部署](#34-本地开发部署)
+- [4. CRD 参考](#4-crd-参考)
+  - [4.1 InferenceService](#41-inferenceservice)
+  - [4.2 LoRABinding](#42-lorabinding)
+  - [4.3 RolloutChannel](#43-rolloutchannel)
+  - [4.4 ModelRoute](#44-modelroute)
+  - [4.5 TokenRateLimitPolicy](#45-tokenratelimitpolicy)
+  - [4.6 伴生资源代管](#46-伴生资源代管)
+- [5. 编排与调度机制](#5-编排与调度机制)
+  - [5.1 拓扑编译](#51-拓扑编译)
+  - [5.2 ModelHub 与直接 PVC 挂载](#52-modelhub-与直接-pvc-挂载)
+  - [5.3 InstanceType 机型引用](#53-instancetype-机型引用)
+  - [5.4 llm-d InferencePool 与 EPP](#54-llm-d-inferencepool-与-epp)
+  - [5.5 计费段落](#55-计费段落)
+- [6. 观测与运维](#6-观测与运维)
+- [7. 开发](#7-开发)
 
-## 核心架构
+---
+
+## 1. 概览
+
+| CRD | 简称 | 作用域 | 说明 |
+| --- | --- | --- | --- |
+| `InferenceService` | `isvc` | Namespace | 推理模型池：编译为 `Deployment` / `LeaderWorkerSet`、`Service`、`InferencePool` + `EPP`、`KEDA ScaledObject` 与可选伴生资源 |
+| `LoRABinding` | `lora` | Namespace | 将 `ModelHub` 中的 LoRA 适配器热挂载到 `SharedMultiLoRA` 基座 `InferenceService`，更新 Base LoRA ConfigMap 并注册 EPP |
+| `RolloutChannel` | `rchan` | Namespace | 协调 RL 在线采样（`TrainTask` 与 `RLRollout` `InferenceService`）的排空、权重同步状态与 KV 刷新 |
+| `ModelRoute` | `mroute` | Namespace | 暴露逻辑模型名，编译为 Gateway API `HTTPRoute`（支持多后端权重与 Fallback） |
+| `TokenRateLimitPolicy` | `trlp` | Namespace | 声明按用户/等级的 RPM/TPM/并发流限速与 EPP 优先级映射，编译为策略 `ConfigMap` |
+
+## 2. 架构
 
 ```text
-                        客户端调用 (平台公共 MaaS API  /  租户专属模型端点)
-                                                │
-                                                ▼
-┌─────────────────── 统一单层数据面: Envoy + AI Gateway + llm-d Router ───────────────────┐
-│ 北向策略层 (ModelRoute / TokenRateLimitPolicy):                                         │
-│  ├─ API Key / JWT 租户与用户身份认证，剥离外部伪造内部 Header                           │
-│  ├─ Redis 双阶段限速：入口拦截 RPM/并发流/透支余额 + 流结束扣减真实 Input/Output Tokens │
-│  └─ 流式计量审计：强制注入 include_usage + 断流 Chunk 兜底统计 ──▶ Kafka ──▶ ClickHouse │
-│ 南向调度层 (Gateway API Inference Extension + Endpoint Picker EPP):                     │
-│  ├─ 按用户付费等级映射 EPP Flow Control 优先级队列与延迟预测过载保护                    │
-│  └─ Filter-Score-Pick 管线：精确 KV Block 缓存亲和 + LoRA 已加载亲和 + 队列饱和度打分   │
-└───────────────────┬───────────────────────────┬───────────────────────────┬─────────────┘
-                    │                           │                           │
-        (场景二: 公共 MaaS 大模型池)    (场景一 A: 共享基座 Multi-LoRA)  (场景一 B: 租户独占 / RL 采样池)
-                    ▼                           ▼                           ▼
-         ┌─────────────────────┐     ┌─────────────────────┐     ┌─────────────────────────┐
-         │ InferenceService    │     │ InferenceService    │     │ InferenceService        │
-         │ (PD分离 / 多机 LWS) │     │ + LoRABinding × N   │     │ + RolloutChannel (可选) │
-         │ 精确 Prefix Cache   │     │ 零新增 GPU 秒级上线 │     │ RDMA 刷写权重 + 清空 KV │
-         └──────────┬──────────┘     └──────────┬──────────┘     └────────────┬────────────┘
-                    └───────────────────────────┼─────────────────────────────┘
-                                                │
-                      ┌─────────────────────────┴─────────────────────────┐
-                      ▼ 慢路径制品挂载 (秒级只读)                         ▼ 快路径显存直传 (秒级热刷)
-        ModelHub (ModelArtifact + ModelCache)              TrainJob (RL Actor RDMA / NIXL 广播)
+InferenceService ──► InferenceServiceReconciler
+                       ├─ 工作负载: Deployment（单机 / Canary / Prefill+Decode）或 LeaderWorkerSet（多机）
+                       ├─ 服务与路由: ClusterIP Service + InferencePool + EPP (Deployment/Service/Role/RB)
+                       ├─ 弹性伸缩: KEDA ScaledObject（配置 spec.autoscaling 时）
+                       └─ 伴生 CR（可选）: ModelRoute / TokenRateLimitPolicy / LoRABinding
+
+LoRABinding ───────► LoRABindingReconciler ──► Base LoRA ConfigMap + EPP 适配器注册（可选 ValidatingWebhook）
+RolloutChannel ────► RolloutChannelReconciler ──► 协调 TrainTask 与 RLRollout InferenceService 同步状态
+ModelRoute ────────► ModelRouteReconciler ──► Gateway API HTTPRoute
+TokenRateLimitPolicy ──► TokenRateLimitPolicyReconciler ──► 策略 ConfigMap
 ```
 
-## 核心特性与生态对齐
+`pkg/inferpack` 为纯函数编译器，无 I/O，负责把 CRD 规格编译为上述 Kubernetes 对象；`internal/controller` 负责资源读取、OwnerReference 管理与状态回写。
 
-| 能力维度 | 设计机制 | 关联生态契约 |
+## 3. 安装与升级
+
+### 3.1 前置条件
+
+| 依赖 | 要求 | 缺失时 |
 | --- | --- | --- |
-| 屏蔽 `llm-d` 底层复杂度 | `InferenceService` 按模型规格自动编译为 `Deployment`、多机 `LeaderWorkerSet` 或 Prefill/Decode 分离池，配套生成 `InferencePool` 与 `EPP` | `llm-d` v1.0、`gateway-api-inference-extension` |
-| 模型零拷贝极速冷启动 | 直接绑定 `ModelHub` 的 `ModelArtifact`，自动挂载就绪的 `ModelCache` 只读 CAS `subPath`，多副本扩容零重复下载 | `modelhub.scclabs.dev/v1alpha1` (`ModelArtifact`, `ModelCache`) |
-| 租户微调零边际成本上线 | `LoRABinding` 将租户 SFT/RL 产出的 LoRA 动态热加载至共享基座池，同步注册至 EPP LoRA-aware 路由器 | vLLM Dynamic LoRA API、`llm-d` EPP LoRA Scorer |
-| 强化学习在线采样联动 | `RolloutChannel` 编排「网关排空在途请求 → NCCL/RDMA/NIXL 覆写显存权重 → 强制清空 vLLM 与 EPP KV 索引 → 版本栅栏放行」 | `trainjob.scclabs.dev/v1alpha1` (`TrainTask`)、verl / OpenRLHF |
-| 多机 RoCE 网络与实例计费 | 多机全卡实例自动注入 `hostNetwork` + `rdma/hca`；租户独占实例支持 `OnDemand`/`Spot` 与 `status.segments[]` 按段落计费 | 对齐 `TrainJob` / `DevBox` 网络与 Money 计费段契约 |
-| 伴生资源同算子内聚 | `spec.routing` / `spec.rateLimit` / `spec.loras` 直接声明 `ModelRoute`、`TokenRateLimitPolicy` 与 `LoRABinding`，由算子创建、持有并回收，替代平台侧多资源拆解 | `infer.scclabs.dev/v1alpha1` 伴生 CR |
-| 用户级 Token 限速与防漏账 | Pre-check + Post-deduct 双阶段 TPM 令牌桶；强制注入 `include_usage` + 中途断流 Chunk 累计兜底账单；拆分命中缓存 Token | Envoy AI Gateway、Redis、Kafka / ClickHouse / `metering` |
-| SLO 感知弹性扩缩容 | 自动渲染 `KEDA ScaledObject`，采集 `llm-d` EPP 排队深度、KV Cache 使用率与 TTFT 饱和度驱动副本伸缩（支持缩容至 0） | KEDA、Prometheus |
-| 多租户 KV 侧信道防御 | 共享模型池自动按租户注入 Prefix Cache Namespace Salt，严防跨租户通过首字延迟（TTFT）探测私有 Prompt | vLLM Cache Salt、Kubernetes `NetworkPolicy` |
-| 机型目录复用与调度约束 | `spec.instanceTypeRef` 引用 Workspace 的 cluster-scoped `InstanceType`，在内存中展开卡型、显存、`/dev/shm` 与 nodeSelector/tolerations，`status.instanceType` 回写生效机型 | `workspace.scclabs.dev/v1alpha1` (`InstanceType`) |
+| Kubernetes | 1.28+ | — |
+| Gateway API | `gateway.networking.k8s.io/v1`（`HTTPRoute`） | `ModelRoute` 无法渲染 `HTTPRoute` |
+| Gateway API Inference Extension | `inference.networking.k8s.io/v1`（`InferencePool`） | `InferenceService` 跳过 `InferencePool` 或报告渲染错误 |
+| LeaderWorkerSet | 可选，`leaderworkerset.x-k8s.io/v1` | `MultiNode` 拓扑无法创建 `LWS` |
+| KEDA | 可选，`keda.sh/v1alpha1`（`ScaledObject`） | 配置 `spec.autoscaling` 时需要 |
+| ModelHub | 可选，`modelhub.scclabs.dev/v1alpha1`（`ModelArtifact` / `ModelCache`） | 可改用 `modelRef.pvcName` 直接挂载 PVC |
+| Workspace | 可选，`workspace.scclabs.dev/v1alpha1`（`InstanceType`） | 配置 `spec.instanceTypeRef` 时需要；未安装时进入 `Degraded` |
+| cert-manager | 可选，`webhook.enabled=true` 时需要 | 用于签发 `LoRABinding` ValidatingWebhook 证书 |
 
-## 文档目录
+### 3.2 Helm 安装
 
-- [架构总览与双模场景设计](docs/architecture.md) — 统一单层网关设计、双业务维度融合拓扑、关键工程决策（D1–D12）
-- [Operator 与 CRD 规范](docs/operator-and-crd.md) — `InferenceService`、`LoRABinding`、`ModelRoute`、`TokenRateLimitPolicy`、`RolloutChannel` 完整定义与状态机
-- [CRD 样例清单](config/samples/) — 五个 CRD 的最小样例，以及 `instanceTypeRef`、MultiNode、Disaggregated 样例；`test/samples` 会在 envtest 中逐个校验
-- [`llm-d` 深度编排与训推/RL 联动机制](docs/llmd-and-rl-synergy.md) — EPP 精确 KV Events 路由、分级缓存、多机 LWS/PD 分离编译规则与 RL 原子权重刷新协议
-- [北向网关、Token 精准计量与限速架构](docs/gateway-metering-and-ratelimit.md) — 双阶段 TPM/RPM 限速算法、流式断流补偿计费、多维账单拆分与多租户安全红线
-- [演进路线图](docs/roadmap.md) — M0–M4 里程碑划分与端到端性能/计费验收标准
-
-## 快速开始与开发验证
+Chart 位于 `charts/infersvc`，发布到 `oci://ghcr.io/scclabs/charts/infersvc`：
 
 ```bash
-# 生成 CRD / RBAC / DeepCopy 并同步 Helm CRD
-make manifests generate
-
-# 代码规范检查、Helm Chart 校验与单元测试（含 envtest）
-make lint test helm-lint
-
-# 渲染 Helm manifests
-make helm-template >/dev/null
+helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
+  --namespace infersvc-system --create-namespace
 ```
 
-通过 Helm 安装 Operator 与全部 5 个 CRD：
+如需启用 `LoRABinding` 准入校验 Webhook（需集群已安装 `cert-manager`）：
 
 ```bash
-helm upgrade --install infersvc charts/infersvc \
-  --namespace infersvc-system \
-  --create-namespace
+helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
+  --namespace infersvc-system --create-namespace \
+  --set webhook.enabled=true
 ```
 
-## 交付物与发布
+验证安装：
 
-项目采用 Kubebuilder v4 构建并规划/提供以下多架构组件与 Chart：
+```bash
+kubectl -n infersvc-system get deploy,pod
+kubectl get crd | grep infer.scclabs.dev
+kubectl get isvc,lora,rchan,mroute,trlp -A
+```
 
-- `ghcr.io/scclabs/infersvc` — Kubernetes Operator 控制器管理器、拓扑编译器与 Helm 部署镜像
-- `charts/infersvc`（`oci://ghcr.io/scclabs/charts/infersvc`）— 包含 5 个 CRD（`InferenceService`、`LoRABinding`、`RolloutChannel`、`ModelRoute`、`TokenRateLimitPolicy`）的 Helm Chart
-- `ghcr.io/scclabs/infersvc-meter`（规划中，M2+）— Envoy 流式访问日志 / `ext-proc` 计量采集与 Redis TPM 异步扣减守护组件
-- `ghcr.io/scclabs/infersvc-rl-coord`（规划中，M3+）— 面向 RL 在线采样的 Drain/WeightSync/KVCacheFlush 协调器组件
+### 3.3 Chart 与 Manager 参数
+
+| Chart 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `image.repository` / `tag` | `ghcr.io/scclabs/infersvc` / Chart `appVersion` | 镜像地址与标签 |
+| `replicas` | `1` | 控制器副本数 |
+| `leaderElection` | `false` | 多副本部署建议开启 |
+| `extraArgs` | `[]` | 追加到 manager 容器的启动参数 |
+| `crds.install` / `crds.keep` | `true` / `true` | 安装与卸载时保留 CRD |
+| `webhook.enabled` | `false` | 启用 `LoRABinding` ValidatingWebhook（`failurePolicy: Ignore`） |
+| `rbac.create` | `true` | 创建 ClusterRole / ClusterRoleBinding |
+| `serviceAccount.create` / `name` | `true` / `""` | ServiceAccount 配置 |
+| `resources` | 50m/128Mi 请求，500m/512Mi 限制 | 资源配额 |
+| `imagePullSecrets` / `nodeSelector` / `tolerations` / `affinity` / `podAnnotations` / `podLabels` | 空 | Pod 调度与元数据 |
+
+Manager CLI 参数（`cmd/main.go`）：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--metrics-bind-address` | `0` | Metrics 监听地址，`0` 表示关闭 |
+| `--health-probe-bind-address` | `:8081` | `/healthz` 与 `/readyz` |
+| `--leader-elect` | `false` | 启用 Leader 选举（ID: `infer.scclabs.dev`） |
+| `--enable-http2` | `false` | 为 Metrics 服务启用 HTTP/2 |
+| `--enable-webhooks` | `false` | 启用 `LoRABinding` 准入 Webhook（端口 9443） |
+
+### 3.4 本地开发部署
+
+```bash
+make install          # 安装 CRD 到当前 kubeconfig 集群
+make run              # 本机运行 manager
+make uninstall        # 卸载 CRD
+```
+
+## 4. CRD 参考
+
+样例清单位于 `config/samples/`（`test/samples` 会在 envtest 中逐个校验）。
+
+### 4.1 InferenceService
+
+```yaml
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen3-32b-shared-base
+  namespace: infer-shared
+spec:
+  displayName: "Qwen3-32B 共享基座推理池"
+  desiredState: Running                  # Running | Stopped
+  poolMode: SharedMultiLoRA              # DedicatedTenant | PublicMaaS | SharedMultiLoRA | RLRollout
+  billingMode: OnDemand                  # OnDemand | Spot
+  pricePerReplicaHour: "16.00"
+  queueName: ondemand                    # 可选：Kueue LocalQueue（写入 Pod 标签 kueue.x-k8s.io/queue-name）
+  instanceTypeRef: h800-2x               # 可选：引用集群级 workspace InstanceType
+  modelRef:
+    namespace: modelhub-public
+    name: qwen3-32b-instruct-bf16        # 或使用 pvcName 直接挂载 PVC
+  engine:
+    type: vllm                           # vllm | sglang | triton
+    image: cr.example.com/public/vllm-openai:v0.8.5-cuda12.4
+    maxModelLen: 32768
+    gpuMemoryUtilization: "0.90"
+  topology:
+    mode: Auto                           # Auto | SingleNode | MultiNode | Disaggregated
+    replicas: 2
+    tensorParallelSize: 2
+    pipelineParallelSize: 1
+    resourcesPerWorker:
+      gpus: 2
+      gpuModel: H800-80G
+      cpu: "16"
+      memory: 160Gi
+      shmRatio: "0.5"
+  scheduling:
+    nodeSelector:
+      topology.kubernetes.io/zone: zone-a
+  routingAndCache:
+    kvCacheRoutingMode: Heuristic        # Heuristic | PreciseEvents
+    enforceTenantCacheSalt: true
+    cpuOffloadGiB: 32
+    eppImage: ""                         # 缺省 registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0
+  multiLoRA:
+    enabled: true
+    maxActiveLoRAsPerReplica: 16
+    maxCPULoRAsPerReplica: 64
+    maxLoRARank: 64
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 8
+    scaleUpQueueDepthThreshold: 12
+    scaleUpKVCacheThresholdPercent: 82
+    stabilizationWindowSeconds: 180
+```
+
+`status` 关键字段：`phase`（`Pending` / `WarmingCache` / `Starting` / `Ready` / `Updating` / `Degraded` / `Stopped`）、`activeModelDigest`、`instanceType`、`boundModelCache`、`inferencePoolName`、`eppServiceEndpoint`、`readyReplicas`、`desiredReplicas`、`activeLoRABindings`、`currentRevision`、`canaryRevision`、`segments[]`、`conditions[]`。
+
+### 4.2 LoRABinding
+
+将 `ModelHub` 中的 LoRA 适配器挂载至 `SharedMultiLoRA` 基座池：
+
+```yaml
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: LoRABinding
+metadata:
+  name: acme-finance-copilot-v1
+  namespace: forge-acme
+spec:
+  exposedModelName: "acme/finance-copilot:v1.2"
+  adapterArtifactRef:
+    namespace: forge-acme
+    name: finance-qwen3-lora-r32
+  targetBaseServiceRef:
+    namespace: infer-shared
+    name: qwen3-32b-shared-base
+```
+
+`LoRABinding` 控制器负责校验目标基座与 Rank、更新基座的 LoRA ConfigMap（删除时自动重算并清理）并维护 `status.phase`（`Pending` / `WarmingCache` / `Loading` / `Active` / `Unloading` / `Failed`）、`loadedReplicas`、`registeredInEPP`。
+
+启用 `--enable-webhooks` 时，`LoRABindingValidator` 在 `CREATE`/`UPDATE` 时校验：
+1. `adapterArtifactRef.spec.loraSpec.rank <= targetBaseServiceRef.spec.multiLoRA.maxLoRARank`；
+2. 若两侧均非空，校验 `adapterArtifactRef.spec.baseModelRef.ociDigest` 与目标基座 `status.activeModelDigest` 一致。
+
+### 4.3 RolloutChannel
+
+协调上游 `TrainTask` 与 `poolMode: RLRollout` `InferenceService` 的在线权重同步：
+
+```yaml
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: RolloutChannel
+metadata:
+  name: grpo-finance-rollout-chan
+  namespace: forge-acme
+spec:
+  trainTaskRef:
+    namespace: forge-acme
+    name: grpo-finance-run04
+  rolloutServiceRef:
+    name: qwen3-32b-rl-rollout-pool
+  targetPolicyVersion: "step-1200"
+  transport:
+    protocol: nccl-rdma                  # nccl-rdma | nixl-rdma
+    drainTimeoutSeconds: 30
+    abortInFlightOnTimeout: true
+    flushEPPAndEngineKVCache: true
+```
+
+`status.phase`：`Idle` / `Draining` / `SyncingWeights` / `FlushingCache` / `Serving` / `Faulted`。
+
+### 4.4 ModelRoute
+
+编译为 Gateway API `HTTPRoute`：
+
+```yaml
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: ModelRoute
+metadata:
+  name: public-qwen3-32b
+  namespace: infer-public
+spec:
+  modelName: "Qwen/Qwen3-32B"
+  visibility: Public                     # Public | TenantPrivate
+  gatewayRef:
+    name: infersvc-ai-gateway
+    namespace: infer-system
+  pricing:
+    inputPricePerMillion: "2.00"
+    cachedInputPricePerMillion: "0.40"
+    outputPricePerMillion: "8.00"
+  backends:
+    - serviceRef:
+        name: qwen3-32b-prod-v1
+      weight: 90
+    - serviceRef:
+        name: qwen3-32b-canary-v2
+      weight: 10
+  fallbackServiceRef:
+    name: qwen3-32b-shared-backup
+```
+
+### 4.5 TokenRateLimitPolicy
+
+校验 Tiers 唯一性并编译为策略 `ConfigMap`（供网关消费）：
+
+```yaml
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: TokenRateLimitPolicy
+metadata:
+  name: global-maas-tier-policy
+  namespace: infer-public
+spec:
+  targetGatewayRef:
+    name: infersvc-ai-gateway
+  defaultTier: free
+  enforceStreamIncludeUsage: true
+  enableAbortedStreamFallbackMetering: true
+  tiers:
+    - name: enterprise
+      eppPriorityLevel: 100
+      fairnessWeight: 10
+      limitsPerUser:
+        requestsPerMinute: 600
+        tokensPerMinute: 1000000
+        maxConcurrentStreams: 32
+        maxOutputTokensPerRequest: 16384
+    - name: free
+      eppPriorityLevel: 10
+      fairnessWeight: 1
+      limitsPerUser:
+        requestsPerMinute: 15
+        tokensPerMinute: 20000
+        maxConcurrentStreams: 2
+        maxOutputTokensPerRequest: 4096
+```
+
+### 4.6 伴生资源代管
+
+在 `InferenceService.spec` 中声明 `routing`、`rateLimit`、`loras` 时，控制器直接创建并以控制器 `OwnerReference` 持有对应伴生 CR（带标签 `infer.scclabs.dev/companion=<Kind>` 与 `app.kubernetes.io/managed-by=infersvc`）：
+
+| 声明字段 | 生成对象 | 命名规则 |
+| --- | --- | --- |
+| `spec.routing`（`enabled` 缺省 `true`） | `ModelRoute` | `<InferenceService>` |
+| `spec.rateLimit`（`enabled` 缺省 `true`） | `TokenRateLimitPolicy` | `<InferenceService>-ratelimit` |
+| `spec.loras[]` | `LoRABinding`（逐项） | `<InferenceService>-lora-<name/exposedModelName/artifactName>` |
+
+移除配置或设 `enabled: false` 时仅清理控制器托管的对象，不删除用户手工创建的同名 CR；对带有旧版 `kubeport.scclabs.dev/*` 标签的伴生对象，控制器在首次调谐时自动接管并清理旧标签。
+
+## 5. 编排与调度机制
+
+### 5.1 拓扑编译
+
+| `topology.mode` | 编译产物 | 说明 |
+| --- | --- | --- |
+| `SingleNode` | `Deployment`（支持 Canary 第二副本组） | 适用于单机可容纳的模型 |
+| `MultiNode` | `LeaderWorkerSet`（`leaderworkerset.x-k8s.io/v1`） | Leader 与 Worker 成组调度，支持 `rdmaHCA` 与 `hostNetwork` |
+| `Disaggregated` | `Deployment`（`<name>-prefill` + `<name>-decode`） | 独立配置 `prefillPool` 与 `decodePool`，支持 `nixl-rdma` / `mooncake-rdma` |
+| `Auto` | 自动推导 | 根据并行度与资源配置选择 `SingleNode` 或 `MultiNode` |
+
+引擎容器端口默认为 `8000`（`DefaultServingPort`），并自动注入 Readiness 与 Startup 探针。
+
+### 5.2 ModelHub 与直接 PVC 挂载
+
+- 配置 `modelRef.name` 时，控制器读取 `ModelArtifact` 与对应就绪的 `ModelCache`（`status.mountSpec`），将只读 CAS 卷与 `subPath` 挂载到引擎容器（默认 `/models`）。若缓存尚未就绪，`status.phase` 置为 `WarmingCache`。
+- 配置 `modelRef.pvcName` 时，直接挂载指定 PVC，无需安装 ModelHub CRD。
+
+### 5.3 InstanceType 机型引用
+
+`spec.instanceTypeRef` 读取 `workspace.scclabs.dev/v1alpha1` 的集群级 `InstanceType`，**仅在内存中展开**（不回写用户 `spec`），并记录在 `status.instanceType`：
+- 填充 `topology.resourcesPerWorker`（以及未显式声明资源的 `prefillPool` / `decodePool`）；
+- 若机型包含 `rdma: true` 且未显式设置 `rdmaHCA`，补齐 `rdmaHCA: 1`；
+- 将 `nodeSelector`（含 `gpuType` → `nvidia.com/gpu.product`）与 `toleration` 合并到 `spec.scheduling`（显式声明优先）；
+- 机型缺失或 Workspace API 未安装时，进入 `phase: Degraded`（`InstanceTypeReady=False / InstanceTypeUnavailable`），不渲染工作负载。
+
+### 5.4 llm-d InferencePool 与 EPP
+
+每个非停止的 `InferenceService` 渲染：
+- 流量标签 `infer.scclabs.dev/serving: "true"`（由 `serving`、`prefill`、`decode` Pod 携带，`canary` 与 `epp` 不携带）；
+- ClusterIP `Service` 与 `InferencePool`（`inference.networking.k8s.io/v1`，名称 `ipool-<name>`）；
+- Endpoint Picker（`EPP`）`Deployment`、`Service`（gRPC `:9002` / 健康检查 `:9003`）、只读 `Role` 与 `RoleBinding`，默认镜像 `registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0`（可通过 `routingAndCache.eppImage` 覆盖）。
+
+### 5.5 计费段落
+
+`pkg/inferpack/segments.go` 根据当前副本数与 `spec.pricePerReplicaHour` 维护 `status.segments[]`（最多保留 64 段）：副本数或单价变更时自动闭合上一时段并开启新时段；`desiredState: Stopped` 时闭合全部活跃段。
+
+## 6. 观测与运维
+
+常用检查命令：
+
+```bash
+kubectl get isvc,lora,rchan,mroute,trlp -A
+kubectl get isvc <name> -o jsonpath='{.status}' | jq .
+kubectl get inferencepools.inference.networking.k8s.io -A
+kubectl get httproutes.gateway.networking.k8s.io -A
+```
+
+常见状态排查：
+
+| 现象 | 排查方向 |
+| --- | --- |
+| `phase=Degraded` 且 `InstanceTypeReady=False` | 检查 `spec.instanceTypeRef` 是否存在，或集群是否安装了 `workspace.scclabs.dev/v1alpha1` |
+| `phase=WarmingCache` | 检查对应 `ModelHub` `ModelCache` 是否已 `Ready` |
+| `CompanionsReady=False` | 检查 `spec.routing`/`rateLimit`/`loras` 目标网关或制品配置 |
+| `LoRABinding` 创建被 Webhook 拒绝 | 检查 `loraSpec.rank` 是否超出基座 `maxLoRARank`，或 `baseModelRef.ociDigest` 与基座 `activeModelDigest` 不一致 |
+
+## 7. 开发
+
+### 7.1 目录结构
+
+```text
+cmd/main.go                    Manager 入口（5 个控制器、可选 Webhook 与健康检查）
+api/v1alpha1/*_types.go        5 个 CRD Schema 与 common_types.go
+internal/controller/           控制器调谐器、伴生资源同步、InstanceType 解析、LoRABinding Webhook 与 envtest
+pkg/inferpack/                 无 I/O 编译器（拓扑、llm-d/EPP、探针、Gateway、KEDA、计费段、InstanceType）
+config/                        Kustomize CRD、RBAC、Webhook 与 samples/ 清单
+charts/infersvc/               Helm Chart（CRD 通过 hack/sync-helm-crd.sh 自动同步）
+test/samples/                  envtest 样例校验测试
+```
+
+### 7.2 规则
+
+- 严禁手工编辑生成物：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`api/v1alpha1/zz_generated.*.go`、`charts/infersvc/templates/crd.yaml`。
+- 修改 `*_types.go` 或 RBAC/Webhook 注解后，运行 `make manifests generate`（会自动同步 Chart CRD）。
+- 遵循 Kubernetes 日志规范：首字母大写、结尾不加句号、指明对象类型、键值对成对平衡。
+
+### 7.3 校验与发布
+
+```bash
+make manifests generate fmt vet
+make lint
+make test                      # 单元测试与 envtest（离线可直接 go test ./...）
+make helm-lint helm-template
+```
+
+推送 `v<major>.<minor>.<patch>` tag 触发 `.github/workflows/release.yml` 构建并推送多架构镜像 `ghcr.io/scclabs/infersvc:<version>` 及 OCI Helm Chart `oci://ghcr.io/scclabs/charts/infersvc:<version>`。
 
 ## 许可
 
