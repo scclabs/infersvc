@@ -53,7 +53,7 @@ func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
 		backendRefs = append(backendRefs, map[string]any{
 			fieldName:      b.ServiceRef.Name,
 			fieldNamespace: ns,
-			"port":         int64(DefaultServingPort),
+			fieldPort:      int64(DefaultServingPort),
 			"weight":       int64(b.Weight),
 		})
 	}
@@ -65,7 +65,7 @@ func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
 		backendRefs = append(backendRefs, map[string]any{
 			fieldName:      fb.Name,
 			fieldNamespace: ns,
-			"port":         int64(DefaultServingPort),
+			fieldPort:      int64(DefaultServingPort),
 			"weight":       int64(1),
 		})
 	}
