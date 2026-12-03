@@ -380,7 +380,9 @@ EPP v1.5.0 的 vLLM 默认指标映射包含 `vllm:num_requests_waiting`、`vllm
 
 ### 5.6 计费段落
 
-`pkg/inferpack/segments.go` 根据当前副本数与 `spec.pricePerReplicaHour` 维护 `status.segments[]`（最多保留 64 段）：副本数或单价变更时自动闭合上一时段并开启新时段；`desiredState: Stopped` 时闭合全部活跃段。
+`pkg/inferpack/segments.go` 根据计费 Pod 数与 `spec.pricePerReplicaHour` 维护 `status.segments[]`（最多保留 64 段）：Pod 数或单价变更时自动闭合上一时段并开启新时段；计费 Pod 数为 0 时闭合活跃段。
+
+计费 Pod 数是本命名空间内 `infer.scclabs.dev/service=<name>` 且 `infer.scclabs.dev/role` 为 `serving`/`prefill`/`decode`/`canary`、处于 `Running` 或 `Pending` 的 Pod 数量；不包含 `role=epp`，也不按 revision 过滤（滚动期间旧 Pod 仍计费）。计费基数不使用 `desiredReplicas` 兜底：期望的 Pod 尚未创建时不计费。`desiredState: Stopped` 时闭合全部活跃段。`status.desiredReplicas` 仍用于阶段判定与展示。
 
 ## 6. 观测与运维
 

@@ -86,7 +86,8 @@ var _ = Describe("InferSvc controllers", func() {
 			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(2)))
 			g.Expect(cur.Status.InferencePoolName).To(Equal("ipool-llama-chat"))
 			g.Expect(cur.Status.CanaryRevision).NotTo(BeEmpty())
-			g.Expect(cur.Status.Segments).NotTo(BeEmpty())
+			// envtest runs no Deployment controller, so no Pod exists and nothing is billed (#65).
+			g.Expect(cur.Status.Segments).To(BeEmpty())
 		}, testTimeout, testInterval).Should(Succeed())
 
 		var dep appsv1.Deployment

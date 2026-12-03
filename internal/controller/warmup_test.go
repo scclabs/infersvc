@@ -7,6 +7,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -150,6 +151,10 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 
 		key := types.NamespacedName{Name: liveSvcName, Namespace: warmNS}
 
+		// envtest runs no Deployment controller, so the two serving Pods are created here (#65).
+		for i := range 2 {
+			createTestPod(fmt.Sprintf("%s-%d", liveSvcName, i), liveSvcName, "serving", corev1.PodRunning)
+		}
 		// Serving: the Deployment exists and reports two ready replicas (envtest has no kubelet).
 		Eventually(func(g Gomega) {
 			var dep appsv1.Deployment

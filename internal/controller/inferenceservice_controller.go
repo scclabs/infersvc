@@ -150,7 +150,18 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	svc.Status.ActiveLoRABindings = activeLoRAs
 	svc.Status.ReadyReplicas = readyReplicas
 
-	r.updateServiceStatus(&svc, poolApplied, poolErr, cacheReady, hasWorkloads, cacheMsg, readyReplicas, desiredPods, now)
+	// Billing follows the Pods metering charges for: the ones that actually
+	// exist and hold GPUs (#65). A stopped service bills nothing even while its
+	// Pods are still terminating.
+	var billingPods int32
+	if svc.Spec.DesiredState != v1.DesiredStateStopped {
+		billingPods, err = r.countBillingPods(ctx, &svc)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	r.updateServiceStatus(&svc, poolApplied, poolErr, cacheReady, cacheMsg, readyReplicas, desiredPods, billingPods, now)
 
 	if !equalServiceStatus(origStatus, &svc.Status) {
 		if err := r.Status().Update(ctx, &svc); err != nil {
@@ -362,22 +373,51 @@ func (r *InferenceServiceReconciler) hasServingWorkloads(
 	return false, nil
 }
 
+// countBillingPods counts the Pods metering charges for: the Pods of this
+// service that already exist and are Running or Pending. EPP Pods share the
+// service label but only route traffic, so they are excluded by role. Pods from
+// an older revision still hold GPUs during a rollout and are still metered, so
+// there is no revision filter (#65).
+func (r *InferenceServiceReconciler) countBillingPods(ctx context.Context, svc *v1.InferenceService) (int32, error) {
+	// A direct read avoids a cluster-wide Pod informer and sees Pods created
+	// moments ago, which the cache may still lack.
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	var pods corev1.PodList
+	if err := reader.List(ctx, &pods,
+		client.InNamespace(svc.Namespace),
+		client.MatchingLabels{v1.LabelService: svc.Name},
+	); err != nil {
+		return 0, fmt.Errorf("list billing Pods for InferenceService %s: %w", svc.Name, err)
+	}
+	var count int32
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !inferpack.IsBillingRole(pod.Labels[v1.LabelRole]) {
+			continue
+		}
+		if pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodPending {
+			count++
+		}
+	}
+	return count, nil
+}
+
 func (r *InferenceServiceReconciler) updateServiceStatus(
 	svc *v1.InferenceService,
 	poolApplied bool,
 	poolErr error,
-	cacheReady, hasWorkloads bool,
+	cacheReady bool,
 	cacheMsg string,
-	readyReplicas, desiredPods int32,
+	readyReplicas, desiredPods, billingPods int32,
 	now time.Time,
 ) {
-	billReplicas := readyReplicas
-	if svc.Spec.DesiredState == v1.DesiredStateStopped || (!cacheReady && !hasWorkloads) {
-		// Nothing is serving while stopped, or while warming with no workload yet;
-		// do not bill the desired count.
+	billReplicas := billingPods
+	if svc.Spec.DesiredState == v1.DesiredStateStopped {
+		// Nothing is billed while stopped.
 		billReplicas = 0
-	} else if billReplicas == 0 && desiredPods > 0 {
-		billReplicas = desiredPods
 	}
 	svc.Status.Segments = inferpack.SyncBillingSegments(
 		svc.Status.Segments, billReplicas, svc.Spec.PricePerReplicaHour, metav1.NewTime(now))
