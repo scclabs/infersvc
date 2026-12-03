@@ -52,7 +52,7 @@ func baseService() *v1.InferenceService {
 			},
 			Engine: v1.InferEngineSpec{
 				Type:                 v1.EngineVLLM,
-				Image:                "vllm/vllm-openai:v0.8.5",
+				Image:                "vllm/vllm-openai:v0.9.2",
 				MaxModelLen:          32768,
 				GPUMemoryUtilization: "0.90",
 			},
