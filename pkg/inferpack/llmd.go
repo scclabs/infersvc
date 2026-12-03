@@ -155,22 +155,35 @@ func RenderEPPService(svc *v1.InferenceService) *corev1.Service {
 	}
 }
 
-// RenderInferencePool emits an unstructured Gateway API Inference Extension InferencePool.
+// RenderInferencePool emits an unstructured Gateway API Inference Extension InferencePool
+// in inference.networking.k8s.io/v1, the version the GAIE CRD serves (v1alpha2 is not served
+// and fails apply with no kind match). Field mapping from v1alpha2:
+//   - selector (flat map)      -> selector.matchLabels
+//   - targetPortNumber         -> targetPorts[].number
+//   - extensionRef             -> endpointPickerRef (kind defaults to Service, so port is required)
 func RenderInferencePool(svc *v1.InferenceService) *unstructured.Unstructured {
 	return newNamespacedUnstructured(
-		"inference.networking.k8s.io/v1alpha2",
+		"inference.networking.k8s.io/v1",
 		"InferencePool",
 		InferencePoolName(svc.Name),
 		svc.Namespace,
 		WorkloadLabels(svc, roleServing),
 		map[string]any{
-			"targetPortNumber": int64(DefaultServingPort),
 			"selector": map[string]any{
-				v1.LabelService: svc.Name,
-				v1.LabelRole:    roleServing,
+				"matchLabels": map[string]any{
+					v1.LabelService: svc.Name,
+					v1.LabelRole:    roleServing,
+				},
 			},
-			"extensionRef": map[string]any{
+			"targetPorts": []any{
+				map[string]any{"number": int64(DefaultServingPort)},
+			},
+			"endpointPickerRef": map[string]any{
 				fieldName: EPPName(svc.Name),
+				"kind":    "Service",
+				fieldPort: map[string]any{
+					"number": int64(DefaultEPPPort),
+				},
 			},
 		},
 	)
