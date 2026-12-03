@@ -26,7 +26,6 @@ const (
 	fieldLabels    = "labels"
 	fieldSpec      = "spec"
 	fieldType      = "type"
-	fieldPort      = "port"
 )
 
 func newNamespacedUnstructured(
