@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -123,7 +124,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}
 
-	poolApplied, err := r.reconcileEPPAndAutoscaling(ctx, &svc, topo, now)
+	poolApplied, poolErr, err := r.reconcileEPPAndAutoscaling(ctx, &svc, topo, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -144,13 +145,17 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	svc.Status.ActiveLoRABindings = activeLoRAs
 	svc.Status.ReadyReplicas = readyReplicas
 
-	r.updateServiceStatus(&svc, poolApplied, cacheReady, hasWorkloads, cacheMsg, readyReplicas, desiredReplicas, now)
+	r.updateServiceStatus(&svc, poolApplied, poolErr, cacheReady, hasWorkloads, cacheMsg, readyReplicas, desiredReplicas, now)
 
 	if !equalServiceStatus(origStatus, &svc.Status) {
 		if err := r.Status().Update(ctx, &svc); err != nil {
 			return ctrl.Result{}, err
 		}
 		log.V(1).Info("Updated InferenceService status", "name", svc.Name, "phase", svc.Status.Phase)
+	}
+	// The status already records the failure; returning it requeues with backoff.
+	if poolErr != nil {
+		return ctrl.Result{}, fmt.Errorf("apply InferencePool %s: %w", inferpack.InferencePoolName(svc.Name), poolErr)
 	}
 	return ctrl.Result{}, nil
 }
@@ -194,57 +199,59 @@ func (r *InferenceServiceReconciler) reconcileWorkloads(
 	return readyReplicas, nil
 }
 
+// reconcileEPPAndAutoscaling applies the serving Service, EPP, the InferencePool
+// and the autoscaler. An InferencePool apply failure is returned as poolErr, not
+// err, so the caller can record it in InferencePoolReady; err is reserved for
+// failures that stop the reconcile.
 func (r *InferenceServiceReconciler) reconcileEPPAndAutoscaling(
 	ctx context.Context,
 	svc *v1.InferenceService,
 	topo v1.TopologyMode,
 	now time.Time,
-) (bool, error) {
+) (poolApplied bool, poolErr error, err error) {
 	servingSvc := inferpack.RenderServingService(svc)
 	if err := controllerutil.SetControllerReference(svc, servingSvc, r.Scheme); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if err := serverSideApply(ctx, r.Client, servingSvc); err != nil {
-		return false, err
+		return false, nil, err
 	}
 
 	eppDep := inferpack.RenderEPPDeployment(svc)
 	if err := controllerutil.SetControllerReference(svc, eppDep, r.Scheme); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if err := serverSideApply(ctx, r.Client, eppDep); err != nil {
-		return false, err
+		return false, nil, err
 	}
 
 	eppSvc := inferpack.RenderEPPService(svc)
 	if err := controllerutil.SetControllerReference(svc, eppSvc, r.Scheme); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if err := serverSideApply(ctx, r.Client, eppSvc); err != nil {
-		return false, err
+		return false, nil, err
 	}
 
-	poolApplied, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, inferpack.RenderInferencePool(svc))
-	if err != nil {
-		return false, err
-	}
+	poolApplied, poolErr = inferencePoolApplyResult(
+		applyOwned(ctx, r.Client, r.Scheme, svc, inferpack.RenderInferencePool(svc)))
 
 	if so := inferpack.RenderScaledObject(svc, svc.Name, now); so != nil {
 		kedaApplied, kedaErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, so)
 		if kedaErr != nil {
-			return false, kedaErr
+			return poolApplied, poolErr, kedaErr
 		}
 		if !kedaApplied && topo == v1.TopologySingleNode {
 			if err := r.applyHPAFallback(ctx, svc, now); err != nil {
-				return false, err
+				return poolApplied, poolErr, err
 			}
 		}
 	} else if topo == v1.TopologySingleNode {
 		if err := r.applyHPAFallback(ctx, svc, now); err != nil {
-			return false, err
+			return poolApplied, poolErr, err
 		}
 	}
-	return poolApplied, nil
+	return poolApplied, poolErr, nil
 }
 
 func (r *InferenceServiceReconciler) applyHPAFallback(ctx context.Context, svc *v1.InferenceService, now time.Time) error {
@@ -295,7 +302,9 @@ func (r *InferenceServiceReconciler) hasServingWorkloads(
 
 func (r *InferenceServiceReconciler) updateServiceStatus(
 	svc *v1.InferenceService,
-	poolApplied, cacheReady, hasWorkloads bool,
+	poolApplied bool,
+	poolErr error,
+	cacheReady, hasWorkloads bool,
 	cacheMsg string,
 	readyReplicas, desiredReplicas int32,
 	now time.Time,
@@ -337,16 +346,28 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 		Message: cacheMsg, ObservedGeneration: svc.Generation,
 	})
 
-	poolReason := "InferencePoolSynced"
-	poolMsg := "llm-d InferencePool and EPP synchronized"
-	if !poolApplied {
-		poolReason = "InferencePoolCRDAbsent"
-		poolMsg = "InferencePool CRD absent; EPP Service ready directly"
+	setInferencePoolCondition(&svc.Status.Conditions, svc.Generation, poolApplied, poolErr)
+}
+
+// setInferencePoolCondition records InferencePoolReady. Only an absent kind is
+// the documented fallback (True, EPP Service used directly); any other apply
+// failure is False and carries its real cause.
+func setInferencePoolCondition(conds *[]metav1.Condition, generation int64, applied bool, applyErr error) {
+	cond := metav1.Condition{
+		Type: "InferencePoolReady", Status: metav1.ConditionTrue,
+		Reason: "InferencePoolSynced", Message: "llm-d InferencePool and EPP synchronized",
+		ObservedGeneration: generation,
 	}
-	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-		Type: "InferencePoolReady", Status: metav1.ConditionTrue, Reason: poolReason,
-		Message: poolMsg, ObservedGeneration: svc.Generation,
-	})
+	switch {
+	case applyErr != nil:
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = "InferencePoolApplyFailed"
+		cond.Message = fmt.Sprintf("InferencePool apply failed: %v", applyErr)
+	case !applied:
+		cond.Reason = "InferencePoolCRDAbsent"
+		cond.Message = "InferencePool CRD absent; EPP Service ready directly"
+	}
+	meta.SetStatusCondition(conds, cond)
 }
 
 func (r *InferenceServiceReconciler) now() time.Time {

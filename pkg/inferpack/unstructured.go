@@ -21,11 +21,11 @@ import "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 const (
 	fieldMetadata  = "metadata"
 	fieldName      = "name"
+	fieldPort      = "port"
 	fieldNamespace = "namespace"
 	fieldLabels    = "labels"
 	fieldSpec      = "spec"
 	fieldType      = "type"
-	fieldPort      = "port"
 )
 
 func newNamespacedUnstructured(

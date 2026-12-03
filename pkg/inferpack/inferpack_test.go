@@ -23,6 +23,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
@@ -205,5 +206,51 @@ func TestAutoscalingCronSegmentsAndGateway(t *testing.T) {
 	})
 	if err != nil || !strings.Contains(cm.Data["policy.json"], `"tokensPerMinute": 20000`) {
 		t.Fatalf("RateLimitConfigMap err=%v data=%+v", err, cm)
+	}
+}
+
+// The InferencePool CRD in the cluster serves only inference.networking.k8s.io/v1,
+// whose spec differs from v1alpha2 (selector.matchLabels, targetPorts[],
+// endpointPickerRef). Rendering v1alpha2 makes apply fail with no kind match.
+func TestRenderInferencePoolUsesServedV1Schema(t *testing.T) {
+	svc := baseService()
+	pool := RenderInferencePool(svc)
+
+	if got := pool.GetAPIVersion(); got != "inference.networking.k8s.io/v1" {
+		t.Fatalf("apiVersion = %q, want inference.networking.k8s.io/v1", got)
+	}
+	if pool.GetKind() != "InferencePool" || pool.GetName() != InferencePoolName(svc.Name) || pool.GetNamespace() != svc.Namespace {
+		t.Fatalf("identity = %s %s/%s", pool.GetKind(), pool.GetNamespace(), pool.GetName())
+	}
+
+	matchLabels, found, err := unstructured.NestedStringMap(pool.Object, "spec", "selector", "matchLabels")
+	if err != nil || !found {
+		t.Fatalf("spec.selector.matchLabels missing: found=%v err=%v", found, err)
+	}
+	if matchLabels[v1.LabelService] != svc.Name || matchLabels[v1.LabelRole] != roleServing {
+		t.Errorf("selector.matchLabels = %v", matchLabels)
+	}
+
+	ports, _, _ := unstructured.NestedSlice(pool.Object, "spec", "targetPorts")
+	if len(ports) != 1 || ports[0].(map[string]any)["number"] != int64(DefaultServingPort) {
+		t.Errorf("spec.targetPorts = %v, want [{number: %d}]", ports, DefaultServingPort)
+	}
+
+	epp, found, err := unstructured.NestedMap(pool.Object, "spec", "endpointPickerRef")
+	if err != nil || !found {
+		t.Fatalf("spec.endpointPickerRef missing: found=%v err=%v", found, err)
+	}
+	if epp["name"] != EPPName(svc.Name) || epp["kind"] != "Service" {
+		t.Errorf("endpointPickerRef name/kind = %v/%v", epp["name"], epp["kind"])
+	}
+	if port, _ := epp["port"].(map[string]any); port["number"] != int64(DefaultEPPPort) {
+		t.Errorf("endpointPickerRef.port = %v, want number %d", epp["port"], DefaultEPPPort)
+	}
+
+	// v1alpha2-only fields must not leak into the v1 object.
+	for _, legacy := range []string{"extensionRef", "targetPortNumber"} {
+		if _, ok := pool.Object["spec"].(map[string]any)[legacy]; ok {
+			t.Errorf("spec.%s is a v1alpha2 field and must not be rendered", legacy)
+		}
 	}
 }
