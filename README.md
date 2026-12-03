@@ -25,7 +25,8 @@
   - [5.2 ModelHub 与直接 PVC 挂载](#52-modelhub-与直接-pvc-挂载)
   - [5.3 InstanceType 机型引用](#53-instancetype-机型引用)
   - [5.4 llm-d InferencePool 与 EPP](#54-llm-d-inferencepool-与-epp)
-  - [5.5 计费段落](#55-计费段落)
+  - [5.5 EPP 指标映射与引擎版本兼容性](#55-epp-指标映射与引擎版本兼容性)
+  - [5.6 计费段落](#56-计费段落)
 - [6. 观测与运维](#6-观测与运维)
 - [7. 开发](#7-开发)
 
@@ -156,7 +157,7 @@ spec:
     name: qwen3-32b-instruct-bf16        # 或使用 pvcName 直接挂载 PVC
   engine:
     type: vllm                           # vllm | sglang | triton
-    image: cr.example.com/public/vllm-openai:v0.8.5-cuda12.4
+    image: cr.example.com/public/vllm-openai:v0.9.2
     maxModelLen: 32768
     gpuMemoryUtilization: "0.90"
   topology:
@@ -356,7 +357,28 @@ spec:
 - ClusterIP `Service` 与 `InferencePool`（`inference.networking.k8s.io/v1`，名称 `ipool-<name>`）；
 - Endpoint Picker（`EPP`）`Deployment`、`Service`（gRPC `:9002` / 健康检查 `:9003`）、只读 `Role` 与 `RoleBinding`，默认镜像 `registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0`（可通过 `routingAndCache.eppImage` 覆盖）。
 
-### 5.5 计费段落
+### 5.5 EPP 指标映射与引擎版本兼容性
+
+EPP v1.5.0 的 vLLM 默认指标映射包含 `vllm:num_requests_waiting`、`vllm:num_requests_running`、`vllm:kv_cache_usage_perc`、`vllm:lora_requests_info` 与 `vllm:cache_config_info`。其中 `vllm:kv_cache_usage_perc` 自 **vLLM v0.9.2** 起才提供；更早的引擎（如 v0.8.5、v0.9.0）只暴露 `vllm:gpu_cache_usage_perc`，EPP 会在每个抓取周期记录：
+
+```text
+"msg":"extract failed","endpoint":"<pod-ip>","extractor":"core-metrics-extractor","error":"metric family \"vllm:kv_cache_usage_perc\" not found"
+```
+
+影响：
+
+- **路由不受影响**：`vllm:num_requests_*` 等指标仍能正常提取，InferencePool 与副本选择照常工作；
+- **KV cache 利用率取不到**：依赖该指标的调度信号（如缓存感知打分）缺失，只能按其余信号决策；
+- **日志噪声**：每个抓取周期都会产生 `extract failed`，容易掩盖真正的问题。
+
+因此样例（`config/samples/`）统一使用 `vllm/vllm-openai:v0.9.2`。Docker Hub 的 `vllm/vllm-openai` 仓库不使用 `-cudaXX.Y` 后缀（CUDA 运行时随镜像内置），升级时按上游实际存在的 tag 填写即可。若必须使用旧引擎，需要自行把 EPP 映射改为 `vllm:gpu_cache_usage_perc`（例如通过 `routingAndCache.eppImage` 指定带自定义配置的 EPP 镜像）；本版本算子不会根据 `engine.image` 自动切换映射。
+
+| 引擎版本 | 暴露的缓存指标 | EPP v1.5.0 默认映射 |
+| --- | --- | --- |
+| < v0.9.2 | `vllm:gpu_cache_usage_perc` | `kv_cache_usage_perc` 缺失，持续 `extract failed` |
+| >= v0.9.2 | `vllm:gpu_cache_usage_perc` 与 `vllm:kv_cache_usage_perc` | 正常提取 |
+
+### 5.6 计费段落
 
 `pkg/inferpack/segments.go` 根据当前副本数与 `spec.pricePerReplicaHour` 维护 `status.segments[]`（最多保留 64 段）：副本数或单价变更时自动闭合上一时段并开启新时段；`desiredState: Stopped` 时闭合全部活跃段。
 
