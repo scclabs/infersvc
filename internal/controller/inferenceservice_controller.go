@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -585,19 +586,26 @@ func equalServiceStatus(a, b *v1.InferenceServiceStatus) bool {
 }
 
 func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	builder := ctrl.NewControllerManagedBy(mgr).
+	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.InferenceService{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&v1.ModelRoute{}).
 		Owns(&v1.TokenRateLimitPolicy{}).
-		Owns(&v1.LoRABinding{})
+		Owns(&v1.LoRABinding{}).
+		// Billing counts the Pods that exist, so Pod appearance, phase change
+		// and deletion must reconcile even when no workload status changes (#70).
+		// The manager cache only holds Pods carrying LabelManagedBy, and the
+		// predicate drops EPP and unlabelled Pods.
+		Watches(&corev1.Pod{},
+			handler.EnqueueRequestsFromMapFunc(r.servicesForPod),
+			builder.WithPredicates(billingPodPredicate()))
 	// spec.instanceTypeRef is optional: watch flavors only when the workspace
 	// API is installed, because an informer for an absent CRD never syncs.
 	if _, err := mgr.GetRESTMapper().RESTMapping(inferpack.InstanceTypeGVK.GroupKind()); err == nil {
 		flavor := &unstructured.Unstructured{}
 		flavor.SetGroupVersionKind(inferpack.InstanceTypeGVK)
-		builder = builder.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.servicesForInstanceType))
+		bldr = bldr.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.servicesForInstanceType))
 	}
 	// MultiNode readiness comes from the LeaderWorkerSet status, so watch it
 	// (and requeue on group readiness changes) when its API is installed.
@@ -605,9 +613,9 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if _, err := mgr.GetRESTMapper().RESTMapping(lwsGVK.GroupKind(), lwsGVK.Version); err == nil {
 		lws := &unstructured.Unstructured{}
 		lws.SetGroupVersionKind(lwsGVK)
-		builder = builder.Owns(lws)
+		bldr = bldr.Owns(lws)
 	}
-	return builder.Named("inferenceservice").Complete(r)
+	return bldr.Named("inferenceservice").Complete(r)
 }
 
 // companionSummary renders the applied companion names for the status condition.

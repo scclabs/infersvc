@@ -88,7 +88,9 @@ var _ = BeforeSuite(func() {
 	Expect(k8sClient).NotTo(BeNil())
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:  scheme.Scheme,
+		Scheme: scheme.Scheme,
+		// Mirror cmd/main.go: the Pod informer only holds managed Pods (#70).
+		Cache:   CacheOptions(),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 		WebhookServer: webhook.NewServer(webhook.Options{
 			Host:    testEnv.WebhookInstallOptions.LocalServingHost,
