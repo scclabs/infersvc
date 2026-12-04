@@ -70,6 +70,25 @@ const (
 	rdmaResourceKey = corev1.ResourceName("rdma/hca")
 )
 
+// multiNodeRole identifies which template of a MultiNode LeaderWorkerSet a Pod comes
+// from. The empty value means "not part of a MultiNode group".
+type multiNodeRole string
+
+const (
+	multiNodeLeader multiNodeRole = v1.LabelLWSNodeLeader
+	multiNodeWorker multiNodeRole = v1.LabelLWSNodeWorker
+
+	// The kubelet expands $(VAR) in container args from the container env. LWS injects
+	// these three variables into every container through its mutating Pod webhook, so
+	// the rendered template keeps the literal placeholders instead of one Pod's identity.
+	lwsGroupSizeArg     = "--nnodes=$(LWS_GROUP_SIZE)"
+	lwsWorkerIndexArg   = "--node-rank=$(LWS_WORKER_INDEX)"
+	lwsLeaderAddressArg = "--master-addr=$(LWS_LEADER_ADDRESS)"
+	// vLLM v0.11.1+ requires the mp backend for --nnodes > 1; Ray is not used (#59).
+	lwsExecutorBackendArg = "--distributed-executor-backend=mp"
+	lwsHeadlessArg        = "--headless"
+)
+
 // IsBillingRole reports whether Pods with this serving role are billed by
 // metering. EPP Pods carry the InferenceService label but only route traffic
 // instead of holding model weights, so they are not billed (#65).
@@ -162,8 +181,18 @@ func RevisionHash(svc *v1.InferenceService) string {
 	return hex.EncodeToString(sum[:4])
 }
 
-// EngineArgs renders the container CLI arguments for the selected inference engine.
+// EngineArgs renders the container CLI arguments for the selected inference engine as an
+// independent replica. MultiNode Pods use engineArgs with a group role instead.
 func EngineArgs(svc *v1.InferenceService, modelPath string, tp, pp int32) []string {
+	return engineArgs(svc, modelPath, tp, pp, "")
+}
+
+// engineArgs renders the engine CLI arguments. For a MultiNode vLLM group every node
+// joins the same torch.distributed job: the leader serves HTTP and launches the group,
+// while the worker is headless and only runs engine processes. Only vLLM implements this
+// protocol, so SGLang and Triton keep their single-node arguments until their own
+// multi-node modes are wired up. TP stays within a node; PP is the node count.
+func engineArgs(svc *v1.InferenceService, modelPath string, tp, pp int32, mn multiNodeRole) []string {
 	if modelPath == "" {
 		modelPath = DefaultModelMountPath
 	}
@@ -212,6 +241,16 @@ func EngineArgs(svc *v1.InferenceService, modelPath string, tp, pp int32) []stri
 		}
 		if svc.Spec.RoutingAndCache.CPUOffloadGiB > 0 {
 			args = append(args, "--cpu-offload-gb="+strconv.Itoa(int(svc.Spec.RoutingAndCache.CPUOffloadGiB)))
+		}
+		if mn != "" {
+			// LWS_GROUP_SIZE is the node count, LWS_WORKER_INDEX is 0 for the leader and
+			// 1..n-1 for workers, and LWS_LEADER_ADDRESS is the leader's DNS name.
+			// vLLM v0.11.1 is the first release with --nnodes/--node-rank/--master-addr;
+			// earlier images reject them, so MultiNode requires v0.11.1 or newer.
+			args = append(args, lwsGroupSizeArg, lwsWorkerIndexArg, lwsLeaderAddressArg, lwsExecutorBackendArg)
+			if mn == multiNodeWorker {
+				args = append(args, lwsHeadlessArg)
+			}
 		}
 	}
 	return append(args, svc.Spec.Engine.ExtraArgs...)
@@ -274,7 +313,7 @@ func renderSingleDeployment(
 	forceRDMA bool,
 ) *appsv1.Deployment {
 	labels := WorkloadLabels(svc, role)
-	podTemplate := BuildWorkerPodTemplate(svc, role, tp, pp, res, mount, forceRDMA)
+	podTemplate := BuildWorkerPodTemplate(svc, role, tp, pp, res, mount, forceRDMA, "")
 	if role != roleServing {
 		podTemplate.Labels[v1.LabelRole] = role
 	}
@@ -317,18 +356,23 @@ func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) (*uns
 	pp := max(svc.Spec.Topology.PipelineParallelSize, 1)
 	tp := max(svc.Spec.Topology.TensorParallelSize, 1)
 
-	leaderTmpl := BuildWorkerPodTemplate(svc, roleServing, tp, pp, svc.Spec.Topology.ResourcesPerWorker, mount, true)
+	// The leader runs the OpenAI API server and joins the distributed job as node 0.
+	// Workers run the same engine with --headless and node-rank from LWS_WORKER_INDEX.
+	// They deliberately carry no LabelServing and no HTTP probes: a headless worker
+	// serves nothing, so the container is Ready as soon as it runs, and readiness of the
+	// whole group is summarised by LeaderWorkerSet.status.readyReplicas (in groups).
+	res := svc.Spec.Topology.ResourcesPerWorker
+	leaderTmpl := BuildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, multiNodeLeader)
 	leaderSpec, err := podTemplateToMap(leaderTmpl)
 	if err != nil {
 		return nil, fmt.Errorf("convert LeaderWorkerSet leader template: %w", err)
 	}
-	// Only the leader exposes the HTTP serving port, so only it carries HTTP probes.
-	workerTmpl := leaderTmpl.DeepCopy()
+	workerTmpl := BuildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, multiNodeWorker)
 	for i := range workerTmpl.Spec.Containers {
 		workerTmpl.Spec.Containers[i].ReadinessProbe = nil
 		workerTmpl.Spec.Containers[i].StartupProbe = nil
 	}
-	workerSpec, err := podTemplateToMap(*workerTmpl)
+	workerSpec, err := podTemplateToMap(workerTmpl)
 	if err != nil {
 		return nil, fmt.Errorf("convert LeaderWorkerSet worker template: %w", err)
 	}
@@ -373,13 +417,17 @@ func BuildWorkerPodTemplate(
 	res v1.WorkerResources,
 	mount ModelMountSpec,
 	forceRDMA bool,
+	mn multiNodeRole,
 ) corev1.PodTemplateSpec {
 	labels := WorkloadLabels(svc, role)
 	if role != roleServing {
 		labels[v1.LabelRole] = role
 	}
-	if servesUserTraffic(role) {
+	if servesUserTraffic(role) && mn != multiNodeWorker {
 		labels[v1.LabelServing] = v1.LabelServingValue
+	}
+	if mn != "" {
+		labels[v1.LabelLWSNode] = string(mn)
 	}
 
 	cpuQty := parseQty(res.CPU, "8")
@@ -488,7 +536,7 @@ func BuildWorkerPodTemplate(
 		Containers: []corev1.Container{{
 			Name:           "engine",
 			Image:          svc.Spec.Engine.Image,
-			Args:           EngineArgs(svc, mountPath, tp, pp),
+			Args:           engineArgs(svc, mountPath, tp, pp, mn),
 			Ports:          ports,
 			Env:            env,
 			Resources:      corev1.ResourceRequirements{Requests: requests, Limits: limits},
