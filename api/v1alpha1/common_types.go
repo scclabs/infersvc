@@ -97,6 +97,18 @@ type ModelRef struct {
 	MountPath string `json:"mountPath,omitempty"`
 }
 
+// RDMAMode values select how worker Pods attach the RDMA fabric. The names
+// match workspace InstanceType spec.rdma.mode.
+const (
+	// RDMAModeHostNetwork shares the host network namespace, the workspace
+	// default when spec.rdma.mode is omitted.
+	RDMAModeHostNetwork = "HostNetwork"
+	// RDMAModeMultus attaches a secondary CNI through pod annotations.
+	RDMAModeMultus = "Multus"
+	// RDMAModeIB injects the extended resource only and leaves networking alone.
+	RDMAModeIB = "IB"
+)
+
 // WorkerResources declares the per-worker compute, GPU, RDMA, and /dev/shm shape.
 type WorkerResources struct {
 	// +optional
@@ -108,6 +120,16 @@ type WorkerResources struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	RDMAHCA int32 `json:"rdmaHCA,omitempty"`
+	// RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
+	// (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+	// the flavor's rdma.mode when unset.
+	// +optional
+	// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
+	RDMAMode string `json:"rdmaMode,omitempty"`
+	// RDMAAnnotations are Pod annotations the Multus CNI needs, inherited from
+	// the flavor's rdma.annotations. They only apply when RDMAMode is Multus.
+	// +optional
+	RDMAAnnotations map[string]string `json:"rdmaAnnotations,omitempty"`
 	// +optional
 	// +kubebuilder:default="8"
 	CPU string `json:"cpu,omitempty"`

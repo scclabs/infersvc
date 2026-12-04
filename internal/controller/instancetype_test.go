@@ -130,6 +130,44 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 
+	It("renders a Multus flavor without host networking", func() {
+		// A Multus fabric attaches a secondary CNI through pod annotations
+		// instead of sharing the host namespace (#80).
+		Expect(unstructured.SetNestedMap(flavor.Object, map[string]any{
+			"mode":      "Multus",
+			"resources": map[string]any{"rdma/hca": int64(1)},
+			"annotations": map[string]any{
+				"k8s.v1.cni.cncf.io/networks": "rdma-net",
+			},
+		}, "spec", "rdma")).To(Succeed())
+		Expect(k8sClient.Update(ctx, flavor)).To(Succeed())
+
+		svc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "multus-svc", Namespace: "default"},
+			Spec: v1.InferenceServiceSpec{
+				Engine:          v1.InferEngineSpec{Image: testEngineImage},
+				InstanceTypeRef: flavor.GetName(),
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
+
+		var dep appsv1.Deployment
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &dep)
+		}, testTimeout, testInterval).Should(Succeed())
+
+		podSpec := dep.Spec.Template.Spec
+		Expect(podSpec.HostNetwork).To(BeFalse(), "Multus must not share the host network")
+		// The API server stamps the default ClusterFirst onto the template; it
+		// must not become ClusterFirstWithHostNet.
+		Expect(podSpec.DNSPolicy).To(Equal(corev1.DNSClusterFirst), "Multus keeps the cluster's default DNS policy")
+		Expect(dep.Spec.Template.Annotations).To(HaveKeyWithValue(
+			"k8s.v1.cni.cncf.io/networks", "rdma-net"))
+		Expect(dep.Spec.Template.Spec.Containers[0].Resources.Requests).To(HaveKeyWithValue(
+			corev1.ResourceName("rdma/hca"), resource.MustParse("1")))
+	})
+
 	It("degrades on a missing flavor and recovers when it appears", func() {
 		svc := &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: "missing-flavor-svc", Namespace: "default"},

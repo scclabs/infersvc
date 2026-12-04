@@ -500,6 +500,10 @@ func BuildWorkerPodTemplate(
 		requests[gpuResourceKey] = gpuQty.DeepCopy()
 	}
 	useRDMA := res.RDMAHCA > 0 || (forceRDMA && res.GPUs >= 8)
+	rdmaMode := res.RDMAMode
+	if rdmaMode == "" {
+		rdmaMode = v1.RDMAModeHostNetwork
+	}
 	if useRDMA {
 		rdmaCount := max(res.RDMAHCA, 1)
 		rdmaQty := *resource.NewQuantity(int64(rdmaCount), resource.DecimalSI)
@@ -602,17 +606,27 @@ func BuildWorkerPodTemplate(
 		Containers:       []corev1.Container{engineContainer},
 		Volumes:          volumes,
 	}
-	if useRDMA {
+	// RDMA mode decides the Pod networking (#80): only HostNetwork shares the
+	// host namespace. Multus attaches a secondary CNI and IB injects the
+	// extended resource alone, so both keep the cluster's default DNS.
+	if useRDMA && rdmaMode == v1.RDMAModeHostNetwork {
 		podSpec.HostNetwork = true
 		podSpec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
 	}
 	podSpec.NodeSelector = SchedulingSelector(svc, res)
 	podSpec.Tolerations = svc.Spec.Scheduling.Tolerations
 
+	annotations := propagatedAnnotations(svc)
+	if useRDMA && rdmaMode == v1.RDMAModeMultus {
+		// The flavor's Multus annotations sit under the user's own Pod
+		// annotations, which win on conflict.
+		annotations = mergeRDMAAnnotations(annotations, res.RDMAAnnotations)
+	}
+
 	return corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
 			Labels:      labels,
-			Annotations: propagatedAnnotations(svc),
+			Annotations: annotations,
 		},
 		Spec: podSpec,
 	}

@@ -331,7 +331,7 @@ spec:
 | `topology.mode` | 编译产物 | 说明 |
 | --- | --- | --- |
 | `SingleNode` | `Deployment`（支持 Canary 第二副本组） | 适用于单机可容纳的模型 |
-| `MultiNode` | `LeaderWorkerSet`（`leaderworkerset.x-k8s.io/v1`） | Leader 与 Worker 成组调度，支持 `rdmaHCA` 与 `hostNetwork` |
+| `MultiNode` | `LeaderWorkerSet`（`leaderworkerset.x-k8s.io/v1`） | Leader 与 Worker 成组调度，支持 `rdmaHCA`、`rdmaMode` 与 `hostNetwork` |
 | `Disaggregated` | `Deployment`（`<name>-prefill` + `<name>-decode`） | 独立配置 `prefillPool` 与 `decodePool`，支持 `nixl-rdma` / `mooncake-rdma` |
 | `Auto` | 自动推导 | 根据并行度与资源配置选择 `SingleNode` 或 `MultiNode` |
 
@@ -370,7 +370,8 @@ spec:
 `spec.instanceTypeRef` 读取 `workspace.scclabs.dev/v1alpha1` 的集群级 `InstanceType`，**仅在内存中展开**（不回写用户 `spec`），并记录在 `status.instanceType`。解析按 workspace 0.14.2 的 schema（`spec.cpu` 为 int-or-string、`spec.gpuModel`、`spec.rdma` 对象、`spec.tolerations` 列表）进行：
 - 填充 `topology.resourcesPerWorker`（以及未显式声明资源的 `prefillPool` / `decodePool`）：`cpu` 接受整数或 Quantity 字符串并**原样继承**（`"64"` → `"64"`，`"2250m"` 保持原样），`memory`、`gpu`、`gpuModel` 随之继承；
 - `spec.rdma` 为对象时视为启用；`rdma.resources["rdma/hca"]` 声明了数量则按其值填 `rdmaHCA`，未声明时按 1 补齐（已显式设置 `rdmaHCA` 的 worker 不被覆盖）；
-- 将 `nodeSelector` 与 `tolerations` 列表全部合并到 `spec.scheduling`：显式声明的条目优先，其余追加，重复项去重；
+- `rdma.mode` 填 `rdmaMode`，`rdma.annotations` 填 `rdmaAnnotations`（未设置时以 flavor 为准，显式值优先）。渲染按 mode 决定 Pod 网络：`HostNetwork`（缺省值）设 `hostNetwork: true` 与 `dnsPolicy: ClusterFirstWithHostNet`；`Multus` 不设 `hostNetwork`、保持默认 DNS，并把 `rdmaAnnotations` 合并进 Pod 模板注解（与用户显式 Pod 注解冲突时用户优先）；`IB` 不设 `hostNetwork`，只注入 `rdma/hca` 资源；
+- 将 `nodeSelector` 与 `tolerations` 列表全部合并到 `spec.scheduling`：显式声明的条目优先，其余追加，重复项（同 key/operator/value/effect）去重；`tolerationSeconds` 一并继承，未声明时保持永久容忍；
 - `nvidia.com/gpu.product` **只从产品名形态的 `gpuModel` 推导**（NFD 保留厂商大小写，如 `NVIDIA-GeForce-RTX-4090`、`Tesla-T4`）。workspace 的 slug（如 `rtx-4090`）不是节点标签值，不参与推导；节点选择以 flavor 或用户显式声明的 `nodeSelector` 为准；
 - 向后兼容旧字段：`gpuModel` 缺失时读 `gpuType`，`tolerations` 缺失时读单数 `toleration`，`rdma` 仍接受布尔值；
 - 机型缺失或 Workspace API 未安装时，进入 `phase: Degraded`（`InstanceTypeReady=False / InstanceTypeUnavailable`），不渲染工作负载。
