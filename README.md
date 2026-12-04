@@ -192,7 +192,7 @@ spec:
     stabilizationWindowSeconds: 180
 ```
 
-`status` 关键字段：`phase`（`Pending` / `WarmingCache` / `Starting` / `Ready` / `Updating` / `Degraded` / `Stopped`）、`activeModelDigest`、`instanceType`、`boundModelCache`、`inferencePoolName`、`eppServiceEndpoint`、`readyReplicas`、`desiredReplicas`、`activeLoRABindings`、`currentRevision`、`canaryRevision`、`segments[]`、`conditions[]`。
+`status` 关键字段：`phase`（`Pending` / `WarmingCache` / `Starting` / `Ready` / `Updating` / `Degraded` / `Stopped`）、`activeModelDigest`、`instanceType`、`boundModelCache`、`inferencePoolName`、`eppServiceEndpoint`、`readyReplicas`、`desiredReplicas`、`activeLoRABindings`、`currentRevision`、`canaryRevision`、`segments[]`、`billingTotals`（被 64 段上限裁剪掉的历史合计）、`conditions[]`。
 
 ### 4.2 LoRABinding
 
@@ -380,7 +380,9 @@ EPP v1.5.0 的 vLLM 默认指标映射包含 `vllm:num_requests_waiting`、`vllm
 
 ### 5.6 计费段落
 
-`pkg/inferpack/segments.go` 根据计费 Pod 数与 `spec.pricePerReplicaHour` 维护 `status.segments[]`（最多保留 64 段）：Pod 数或单价变更时自动闭合上一时段并开启新时段；计费 Pod 数为 0 时闭合活跃段。
+`pkg/inferpack/segments.go` 根据计费 Pod 数与 `spec.pricePerReplicaHour` 维护 `status.segments[]`（最多保留 64 段）：Pod 数或单价变更时自动闭合上一时段并开启新时段；计费 Pod 数为 0 时闭合活跃段。活跃段（无 `endTime`）不参与裁剪。
+
+`status.segments[]` 只是近期视图，不是权威账本：对账以 metering 的 `ResourceUsage` 为准（UTC 窗口冻结、不截断）。超过 64 段被裁剪的部分不会丢失，而是以 `status.billingTotals` 累计保留：`droppedSegments` 为被裁剪段数，`replicaSeconds` 为这些段的 `(endTime-startTime)×replicaCount` 之和（整秒截断）。控制器对每次裁剪的增量做累加而非覆盖，重复调谐同一已裁剪窗口不会重复计入。`billingTotals` 只记时长，不记金额：`pricePerReplicaHour` 是可变的十进制字符串，跨单价求和属于定点十进制运算，由计费侧完成。
 
 计费 Pod 数是本命名空间内 `infer.scclabs.dev/service=<name>` 且 `infer.scclabs.dev/role` 为 `serving`/`prefill`/`decode`/`canary`、处于 `Running` 或 `Pending` 的 Pod 数量；不包含 `role=epp`，也不按 revision 过滤（滚动期间旧 Pod 仍计费）。计费基数不使用 `desiredReplicas` 兜底：期望的 Pod 尚未创建时不计费。`desiredState: Stopped` 时闭合全部活跃段。`status.desiredReplicas` 仍用于阶段判定与展示。
 

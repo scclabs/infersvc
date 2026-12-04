@@ -117,3 +117,22 @@ type BillingSegment struct {
 	StartTime           metav1.Time  `json:"startTime"`
 	EndTime             *metav1.Time `json:"endTime,omitempty"`
 }
+
+// BillingTotals keeps the part of the segment ledger that no longer fits in
+// status.segments. status.segments is a recent view capped at 64 segments, so
+// dropping the oldest ones would silently lose billed time; this running total
+// preserves it. Price is deliberately not summed here: pricePerReplicaHour is
+// a mutable decimal string, and cross-price sums need fixed-point decimal
+// arithmetic, which belongs to the metering side. status.segments remains a
+// recent view only: reconciliation is authoritative in metering ResourceUsage.
+type BillingTotals struct {
+	// ReplicaSeconds is the sum of (endTime - startTime) * replicaCount, in
+	// whole seconds, over every segment dropped from status.segments.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	ReplicaSeconds int64 `json:"replicaSeconds,omitempty"`
+	// DroppedSegments is the number of segments dropped from status.segments.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	DroppedSegments int64 `json:"droppedSegments,omitempty"`
+}

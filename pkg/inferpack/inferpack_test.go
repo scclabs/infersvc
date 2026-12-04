@@ -171,9 +171,9 @@ func TestAutoscalingCronSegmentsAndGateway(t *testing.T) {
 	}
 
 	now := metav1.Now()
-	segs := SyncBillingSegments(nil, 2, "16.00", now)
-	segs = SyncBillingSegments(segs, 4, "16.00", metav1.NewTime(now.Add(time.Minute)))
-	segs = SyncBillingSegments(segs, 0, "16.00", metav1.NewTime(now.Add(2*time.Minute)))
+	segs, _ := SyncBillingSegments(nil, 2, "16.00", now)
+	segs, _ = SyncBillingSegments(segs, 4, "16.00", metav1.NewTime(now.Add(time.Minute)))
+	segs, _ = SyncBillingSegments(segs, 0, "16.00", metav1.NewTime(now.Add(2*time.Minute)))
 	if len(segs) != 2 || segs[0].EndTime == nil || segs[1].EndTime == nil {
 		t.Fatalf("unexpected billing segments: %+v", segs)
 	}
