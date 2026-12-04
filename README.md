@@ -346,6 +346,8 @@ spec:
 
 `LWS_GROUP_SIZE`、`LWS_WORKER_INDEX`、`LWS_LEADER_ADDRESS` 由 LeaderWorkerSet 的 Pod 变更 Webhook 注入到容器 env，再由 kubelet 在容器 args 中展开 `$(VAR)`。因此这些占位符在模板里保持字面量，不随单个 Pod 变化。
 
+**伴生对象命名**：MultiNode 的 `LeaderWorkerSet` 名为 `<name>-lws`，用户侧的 serving `Service` 仍为 `<name>`（`http://<name>.<ns>:8000` 的契约不能改）。两者必须不同名：LeaderWorkerSet 会以自己的名字创建 headless Service 来发布 `<lws>-<idx>.<lws>.<ns>` 的 Pod DNS，`LWS_LEADER_ADDRESS` 通过它解析；若 LWS 与 serving Service 同名，headless Service 会因该名字已被其他控制器持有而被拒绝，组内 Pod 名无法解析，多机组网不可用。升级时控制器会删除旧版本遗留的、由本服务拥有的同名 LeaderWorkerSet（其他控制器拥有的同名对象不碰），避免旧组继续占用 GPU；`EPP`、`InferencePool` 等其他伴生对象名称不变。
+
 并行度语义：
 
 - `topology.tensorParallelSize` 是**单节点内**的 TP；

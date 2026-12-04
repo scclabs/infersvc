@@ -184,6 +184,11 @@ func (r *InferenceServiceReconciler) reconcileWorkloads(
 	mount inferpack.ModelMountSpec,
 ) (int32, error) {
 	if topo == v1.TopologyMultiNode {
+		// Drop the pre-rename object before applying the new one: it still holds
+		// the GPUs the new group needs (#73).
+		if err := r.deleteLegacyLeaderWorkerSet(ctx, svc); err != nil {
+			return 0, err
+		}
 		lws, err := inferpack.RenderLeaderWorkerSet(svc, mount)
 		if err != nil {
 			return 0, err
@@ -356,7 +361,21 @@ func (r *InferenceServiceReconciler) hasServingWorkloads(
 		if err == nil {
 			return true, nil
 		}
-		if apierrors.IsNotFound(err) || isCRDNotInstalled(err) {
+		if meta.IsNoMatchError(err) {
+			return false, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		// A LeaderWorkerSet rendered before #73 under the service name still
+		// counts as running: it must be reconciled, and therefore deleted.
+		legacy := &unstructured.Unstructured{}
+		legacy.SetGroupVersionKind(lws.GroupVersionKind())
+		err = r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}, legacy)
+		if err == nil {
+			return true, nil
+		}
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return false, nil
 		}
 		return false, err
@@ -372,6 +391,42 @@ func (r *InferenceServiceReconciler) hasServingWorkloads(
 		}
 	}
 	return false, nil
+}
+
+// deleteLegacyLeaderWorkerSet removes a LeaderWorkerSet that releases before #73
+// rendered under the InferenceService name. That name now belongs to the serving
+// Service, and LeaderWorkerSet refuses to create its headless Pod-DNS Service
+// under a name already held by another controller. Only an object this service
+// controls is deleted: a same-named object owned by someone else is left alone.
+// An absent CRD or object is not an error.
+func (r *InferenceServiceReconciler) deleteLegacyLeaderWorkerSet(
+	ctx context.Context,
+	svc *v1.InferenceService,
+) error {
+	legacy := &unstructured.Unstructured{}
+	legacy.SetGroupVersionKind(schema.GroupVersionKind{
+		Group: "leaderworkerset.x-k8s.io", Version: "v1", Kind: "LeaderWorkerSet",
+	})
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	err := reader.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}, legacy)
+	if isCRDNotInstalled(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(legacy, svc) {
+		return nil
+	}
+	if err := r.Delete(ctx, legacy); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete legacy LeaderWorkerSet %s/%s: %w", svc.Namespace, svc.Name, err)
+	}
+	logf.FromContext(ctx).Info("Deleted legacy MultiNode LeaderWorkerSet",
+		"leaderworkerset", svc.Name, "namespace", svc.Namespace)
+	return nil
 }
 
 // countBillingPods counts the Pods metering charges for: the Pods of this
