@@ -20,6 +20,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -189,9 +190,10 @@ func TestRenderLeaderWorkerSetCarriesFullPodSpec(t *testing.T) {
 	}
 }
 
-// The worker template differs from the leader by the headless flag, the missing
-// serving label, and the missing HTTP probes; everything else must stay identical.
-func TestRenderLeaderWorkerSetWorkerIsHeadless(t *testing.T) {
+// The worker template runs only the Ray worker command (#74): no vLLM args, no
+// engine probes, and it keeps the missing serving label. Every other container field
+// must stay identical to the leader.
+func TestRenderLeaderWorkerSetWorkerIsRayWorker(t *testing.T) {
 	lws := mustRenderLeaderWorkerSet(t, multiNodeService(), multiNodeMount())
 	leader := lwsContainers(t, lws, "leaderTemplate")[0]
 	worker := lwsContainers(t, lws, "workerTemplate")[0]
@@ -205,21 +207,18 @@ func TestRenderLeaderWorkerSetWorkerIsHeadless(t *testing.T) {
 		}
 	}
 
-	leaderArgs := containerArgs(t, leader)
-	workerArgs := containerArgs(t, worker)
-	if slices.Contains(leaderArgs, "--headless") {
-		t.Errorf("leader args %v must not contain --headless", leaderArgs)
+	if got := containerCommand(t, worker); !slices.Equal(got, []string{"/bin/sh", "-c"}) {
+		t.Errorf("worker command = %v, want [/bin/sh -c]", got)
 	}
-	if got := countArg(workerArgs, "--headless"); got != 1 {
-		t.Errorf("worker args have %d --headless flags, want 1: %v", got, workerArgs)
+	if args := containerArgs(t, worker); len(args) != 1 || !strings.HasPrefix(args[0], "ray start --address=$(LWS_LEADER_ADDRESS):") {
+		t.Errorf("worker args = %v, want the Ray worker script only", args)
 	}
-	if !sameArgs(leaderArgs, slices.DeleteFunc(slices.Clone(workerArgs), func(a string) bool {
-		return a == "--headless"
-	})) {
-		t.Errorf("worker args %v differ from leader args %v by more than --headless", workerArgs, leaderArgs)
+	if strings.Contains(strings.ToLower(strings.Join(containerArgs(t, worker), " ")), "vllm") {
+		t.Errorf("worker args %v must not start vLLM", containerArgs(t, worker))
 	}
 
-	// Compare every other container field.
+	// Compare every other container field. Command is /bin/sh -c on both sides; the
+	// scripts themselves live in args and are covered by the MultiNode tests.
 	wantWorker := maps.Clone(leader)
 	delete(wantWorker, "readinessProbe")
 	delete(wantWorker, "startupProbe")
