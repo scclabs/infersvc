@@ -661,10 +661,27 @@ spec:
                           memory:
                             default: 32Gi
                             type: string
+                          rdmaAnnotations:
+                            additionalProperties:
+                              type: string
+                            description: |-
+                              RDMAAnnotations are Pod annotations the Multus CNI needs, inherited from
+                              the flavor's rdma.annotations. They only apply when RDMAMode is Multus.
+                            type: object
                           rdmaHCA:
                             format: int32
                             minimum: 0
                             type: integer
+                          rdmaMode:
+                            description: |-
+                              RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
+                              (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+                              the flavor's rdma.mode when unset.
+                            enum:
+                            - HostNetwork
+                            - Multus
+                            - IB
+                            type: string
                           shmRatio:
                             description: ShmRatio sets /dev/shm size relative to Memory
                               (default "0.5").
@@ -726,10 +743,27 @@ spec:
                           memory:
                             default: 32Gi
                             type: string
+                          rdmaAnnotations:
+                            additionalProperties:
+                              type: string
+                            description: |-
+                              RDMAAnnotations are Pod annotations the Multus CNI needs, inherited from
+                              the flavor's rdma.annotations. They only apply when RDMAMode is Multus.
+                            type: object
                           rdmaHCA:
                             format: int32
                             minimum: 0
                             type: integer
+                          rdmaMode:
+                            description: |-
+                              RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
+                              (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+                              the flavor's rdma.mode when unset.
+                            enum:
+                            - HostNetwork
+                            - Multus
+                            - IB
+                            type: string
                           shmRatio:
                             description: ShmRatio sets /dev/shm size relative to Memory
                               (default "0.5").
@@ -763,10 +797,27 @@ spec:
                       memory:
                         default: 32Gi
                         type: string
+                      rdmaAnnotations:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          RDMAAnnotations are Pod annotations the Multus CNI needs, inherited from
+                          the flavor's rdma.annotations. They only apply when RDMAMode is Multus.
+                        type: object
                       rdmaHCA:
                         format: int32
                         minimum: 0
                         type: integer
+                      rdmaMode:
+                        description: |-
+                          RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
+                          (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+                          the flavor's rdma.mode when unset.
+                        enum:
+                        - HostNetwork
+                        - Multus
+                        - IB
+                        type: string
                       shmRatio:
                         description: ShmRatio sets /dev/shm size relative to Memory
                           (default "0.5").

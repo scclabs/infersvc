@@ -67,14 +67,16 @@ func TestParseInstanceType(t *testing.T) {
 				}},
 			},
 			want: InstanceTypeShape{
-				CPU:          "64",
-				Memory:       "256Gi",
-				GPUs:         8,
-				GPUModel:     "rtx-4090",
-				RDMA:         true,
-				RDMAHCA:      1,
-				NodeSelector: map[string]string{"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-4090"},
-				Tolerations:  []corev1.Toleration{gpuToleration},
+				CPU:             "64",
+				Memory:          "256Gi",
+				GPUs:            8,
+				GPUModel:        "rtx-4090",
+				RDMA:            true,
+				RDMAHCA:         1,
+				RDMAMode:        "HostNetwork",
+				RDMAAnnotations: map[string]string{"rdma.example.com/device": "mlx5_0"},
+				NodeSelector:    map[string]string{"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-4090"},
+				Tolerations:     []corev1.Toleration{gpuToleration},
 			},
 		},
 		{
@@ -95,26 +97,61 @@ func TestParseInstanceType(t *testing.T) {
 		{
 			name: "rdma object without resources is still enabled",
 			spec: map[string]any{"rdma": map[string]any{"mode": "Multus"}},
-			want: InstanceTypeShape{RDMA: true},
+			want: InstanceTypeShape{RDMA: true, RDMAMode: "Multus"},
+		},
+		{
+			// A missing mode is the workspace schema default, HostNetwork.
+			name: "rdma object without a mode defaults to HostNetwork",
+			spec: map[string]any{"rdma": map[string]any{
+				"resources": map[string]any{"rdma/hca": int64(1)},
+			}},
+			want: InstanceTypeShape{RDMA: true, RDMAHCA: 1, RDMAMode: "HostNetwork"},
+		},
+		{
+			name: "rdma IB carries resources without annotations",
+			spec: map[string]any{"rdma": map[string]any{
+				"mode":      "IB",
+				"resources": map[string]any{"rdma/hca": int64(2)},
+			}},
+			want: InstanceTypeShape{RDMA: true, RDMAHCA: 2, RDMAMode: "IB"},
+		},
+		{
+			name: "rdma Multus carries annotations",
+			spec: map[string]any{"rdma": map[string]any{
+				"mode":        "Multus",
+				"resources":   map[string]any{"rdma/hca": int64(1)},
+				"annotations": map[string]any{"k8s.v1.cni.cncf.io/networks": "rdma-net"},
+			}},
+			want: InstanceTypeShape{
+				RDMA: true, RDMAHCA: 1, RDMAMode: "Multus",
+				RDMAAnnotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "rdma-net"},
+			},
+		},
+		{
+			// workspace writes the documented spelling; accept any casing.
+			name: "rdma mode is case insensitive",
+			spec: map[string]any{"rdma": map[string]any{"mode": "multus"}},
+			want: InstanceTypeShape{RDMA: true, RDMAMode: "Multus"},
 		},
 		{
 			name: "rdma resources without rdma/hca keeps the default count",
 			spec: map[string]any{"rdma": map[string]any{
 				"resources": map[string]any{"other.example.com/hca": int64(2)},
 			}},
-			want: InstanceTypeShape{RDMA: true},
+			want: InstanceTypeShape{RDMA: true, RDMAMode: "HostNetwork"},
 		},
 		{
 			name: "rdma/hca quantity string",
 			spec: map[string]any{"rdma": map[string]any{
 				"resources": map[string]any{"rdma/hca": "2"},
 			}},
-			want: InstanceTypeShape{RDMA: true, RDMAHCA: 2},
+			want: InstanceTypeShape{RDMA: true, RDMAHCA: 2, RDMAMode: "HostNetwork"},
 		},
 		{
-			name: "legacy boolean rdma",
+			// The legacy boolean has no mode to carry; it means host networking.
+			name: "legacy boolean rdma falls back to HostNetwork",
 			spec: map[string]any{"rdma": true},
-			want: InstanceTypeShape{RDMA: true},
+			want: InstanceTypeShape{RDMA: true, RDMAMode: "HostNetwork"},
 		},
 		{
 			name: "legacy gpuType and singular toleration",
@@ -196,6 +233,11 @@ func TestParseInstanceTypeRejectsInvalidInput(t *testing.T) {
 		{name: "rdma/hca negative", spec: map[string]any{"rdma": map[string]any{
 			"resources": map[string]any{"rdma/hca": "-1"},
 		}}, wantSub: "rdma/hca"},
+		{name: "rdma mode", spec: map[string]any{"rdma": map[string]any{"mode": "Sriov"}},
+			wantSub: "spec.rdma.mode"},
+		{name: "rdma annotations", spec: map[string]any{"rdma": map[string]any{
+			"annotations": map[string]any{"rdma.example.com/device": int64(1)},
+		}}, wantSub: "spec.rdma.annotations"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -210,6 +252,96 @@ func TestParseInstanceTypeRejectsInvalidInput(t *testing.T) {
 	}
 	if _, err := ParseInstanceType(nil); err == nil {
 		t.Fatal("nil object accepted")
+	}
+}
+
+func TestParseInstanceTypeTolerationSeconds(t *testing.T) {
+	tests := []struct {
+		name              string
+		toleration        map[string]any
+		wantSeconds       *int64
+		wantTolerationsIn int
+	}{
+		{
+			// encoding/json decodes numbers as float64; the API server's
+			// unstructured conversion yields int64. Both must carry through.
+			name: "int64",
+			toleration: map[string]any{
+				"key": "node.kubernetes.io/unreachable", "operator": "Exists",
+				"effect": "NoExecute", "tolerationSeconds": int64(30),
+			},
+			wantSeconds: new(int64(30)),
+		},
+		{
+			name: "float64",
+			toleration: map[string]any{
+				"key": "node.kubernetes.io/unreachable", "operator": "Exists",
+				"effect": "NoExecute", "tolerationSeconds": float64(60),
+			},
+			wantSeconds: new(int64(60)),
+		},
+		{
+			name: "absent means tolerate forever",
+			toleration: map[string]any{
+				"key": "node.kubernetes.io/unreachable", "operator": "Exists",
+				"effect": "NoExecute",
+			},
+		},
+		{
+			// A malformed value is ignored rather than guessed at.
+			name: "non-integer is ignored",
+			toleration: map[string]any{
+				"key": "node.kubernetes.io/unreachable", "operator": "Exists",
+				"effect": "NoExecute", "tolerationSeconds": "soon",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shape, err := ParseInstanceType(flavorTestObject(map[string]any{
+				"tolerations": []any{tt.toleration},
+			}))
+			if err != nil {
+				t.Fatalf("ParseInstanceType: %v", err)
+			}
+			if len(shape.Tolerations) != 1 {
+				t.Fatalf("tolerations = %+v, want one entry", shape.Tolerations)
+			}
+			got := shape.Tolerations[0].TolerationSeconds
+			switch {
+			case tt.wantSeconds == nil && got != nil:
+				t.Fatalf("tolerationSeconds = %d, want unset", *got)
+			case tt.wantSeconds != nil && (got == nil || *got != *tt.wantSeconds):
+				t.Fatalf("tolerationSeconds = %v, want %d", got, *tt.wantSeconds)
+			}
+		})
+	}
+}
+
+// Same key/operator/value/effect stay one toleration regardless of
+// tolerationSeconds, matching how the API server deduplicates.
+func TestParseInstanceTypeTolerationSecondsKeepsDedupe(t *testing.T) {
+	shape, err := ParseInstanceType(flavorTestObject(map[string]any{
+		"tolerations": []any{
+			map[string]any{
+				"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoExecute",
+				"tolerationSeconds": int64(30),
+			},
+			map[string]any{
+				"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoExecute",
+				"tolerationSeconds": int64(60),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("ParseInstanceType: %v", err)
+	}
+	want := []corev1.Toleration{{
+		Key: "nvidia.com/gpu", Operator: corev1.TolerationOpExists,
+		Effect: corev1.TaintEffectNoExecute, TolerationSeconds: new(int64(30)),
+	}}
+	if !reflect.DeepEqual(shape.Tolerations, want) {
+		t.Fatalf("tolerations = %+v, want %+v", shape.Tolerations, want)
 	}
 }
 
@@ -277,6 +409,78 @@ func TestApplyInstanceTypeShapeKeepsExplicitRDMA(t *testing.T) {
 	ApplyInstanceTypeShape(svc, InstanceTypeShape{RDMA: true, RDMAHCA: 1})
 	if got := svc.Spec.Topology.ResourcesPerWorker.RDMAHCA; got != 4 {
 		t.Fatalf("rdmaHCA = %d, want the explicit 4 kept", got)
+	}
+}
+
+func TestApplyInstanceTypeShapeCarriesRDMANetworking(t *testing.T) {
+	// A pool that declared its own resource shape still gets the flavor's
+	// pod networking: mode and annotations are service-wide, not per-pool.
+	svc := &v1.InferenceService{}
+	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
+		ResourcesPerWorker: v1.WorkerResources{
+			GPUs: 8, CPU: "64", Memory: "128Gi",
+			RDMAAnnotations: map[string]string{"kueue.x-k8s.io/queue-name": "pool-queue"},
+		},
+	}
+	shape := InstanceTypeShape{
+		RDMA: true, RDMAHCA: 1, RDMAMode: v1.RDMAModeMultus,
+		RDMAAnnotations: map[string]string{
+			"k8s.v1.cni.cncf.io/networks": "rdma-net",
+			"kueue.x-k8s.io/queue-name":   "flavor-queue",
+		},
+	}
+	if !ApplyInstanceTypeShape(svc, shape) {
+		t.Fatal("shape application reported no change")
+	}
+
+	cases := []struct {
+		name string
+		res  v1.WorkerResources
+		want map[string]string
+	}{
+		{
+			// The worker declared no annotation, so the flavor's stands.
+			name: "worker",
+			res:  svc.Spec.Topology.ResourcesPerWorker,
+			want: map[string]string{
+				"k8s.v1.cni.cncf.io/networks": "rdma-net",
+				"kueue.x-k8s.io/queue-name":   "flavor-queue",
+			},
+		},
+		{
+			// An explicit annotation wins over the flavor's.
+			name: "prefill pool",
+			res:  svc.Spec.Topology.PrefillPool.ResourcesPerWorker,
+			want: map[string]string{
+				"k8s.v1.cni.cncf.io/networks": "rdma-net",
+				"kueue.x-k8s.io/queue-name":   "pool-queue",
+			},
+		},
+	}
+	for _, tt := range cases {
+		if tt.res.RDMAMode != v1.RDMAModeMultus {
+			t.Errorf("%s rdmaMode = %q, want Multus", tt.name, tt.res.RDMAMode)
+		}
+		if !reflect.DeepEqual(tt.res.RDMAAnnotations, tt.want) {
+			t.Errorf("%s rdmaAnnotations = %v, want %v", tt.name, tt.res.RDMAAnnotations, tt.want)
+		}
+		// The flavor fills worker resources only where the pool left them
+		// undeclared; the declared shape stays.
+		if tt.name == "prefill pool" && (tt.res.CPU != "64" || tt.res.GPUs != 8) {
+			t.Errorf("%s shape = %+v, want the declared 64/8 kept", tt.name, tt.res)
+		}
+	}
+	if ApplyInstanceTypeShape(svc, shape) {
+		t.Fatal("second application reported a change")
+	}
+}
+
+func TestApplyInstanceTypeShapeKeepsExplicitRDMAMode(t *testing.T) {
+	svc := &v1.InferenceService{}
+	svc.Spec.Topology.ResourcesPerWorker.RDMAMode = v1.RDMAModeHostNetwork
+	ApplyInstanceTypeShape(svc, InstanceTypeShape{RDMA: true, RDMAMode: v1.RDMAModeMultus})
+	if got := svc.Spec.Topology.ResourcesPerWorker.RDMAMode; got != v1.RDMAModeHostNetwork {
+		t.Fatalf("rdmaMode = %q, want the explicit HostNetwork kept", got)
 	}
 }
 
@@ -430,5 +634,95 @@ func TestWorkerPodsCarryScheduling(t *testing.T) {
 	}
 	if len(pod.Tolerations) != 1 || pod.Tolerations[0].Key != "gpu" {
 		t.Fatalf("tolerations = %+v", pod.Tolerations)
+	}
+}
+
+// rdma-flavor workloads render their Pod networking by rdma.mode (#80): only
+// HostNetwork shares the host namespace; Multus attaches a secondary CNI
+// through annotations; IB only requests the extended resource.
+func TestWorkerPodTemplateHonorsRDMAMode(t *testing.T) {
+	const queueAnnotation = "kueue.x-k8s.io/queue-name"
+	tests := []struct {
+		name            string
+		mode            string
+		rdmaHCA         int32
+		annotations     map[string]string
+		wantHostNetwork bool
+		wantDNSPolicy   corev1.DNSPolicy
+		wantAnnotations map[string]string
+		wantRDMA        bool
+	}{
+		{
+			name:            "undeclared mode keeps host networking",
+			rdmaHCA:         1,
+			wantHostNetwork: true,
+			wantDNSPolicy:   corev1.DNSClusterFirstWithHostNet,
+			wantAnnotations: map[string]string{queueAnnotation: "infer-queue"},
+			wantRDMA:        true,
+		},
+		{
+			name:            "HostNetwork",
+			mode:            v1.RDMAModeHostNetwork,
+			rdmaHCA:         1,
+			annotations:     map[string]string{"rdma.example.com/device": "mlx5_0"},
+			wantHostNetwork: true,
+			wantDNSPolicy:   corev1.DNSClusterFirstWithHostNet,
+			// Host-network flavors do not attach a secondary CNI.
+			wantAnnotations: map[string]string{queueAnnotation: "infer-queue"},
+			wantRDMA:        true,
+		},
+		{
+			name:        "Multus",
+			mode:        v1.RDMAModeMultus,
+			rdmaHCA:     1,
+			annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "rdma-net"},
+			wantAnnotations: map[string]string{
+				"k8s.v1.cni.cncf.io/networks": "rdma-net",
+				queueAnnotation:               "infer-queue",
+			},
+			wantRDMA: true,
+		},
+		{
+			name:            "IB",
+			mode:            v1.RDMAModeIB,
+			rdmaHCA:         2,
+			wantAnnotations: map[string]string{queueAnnotation: "infer-queue"},
+			wantRDMA:        true,
+		},
+		{
+			// Networking follows RDMA being requested at all: a mode without
+			// resources leaves the Pod alone.
+			name:            "mode without RDMA resources changes nothing",
+			mode:            v1.RDMAModeMultus,
+			annotations:     map[string]string{"k8s.v1.cni.cncf.io/networks": "rdma-net"},
+			wantAnnotations: map[string]string{queueAnnotation: "infer-queue"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := baseService()
+			// A flavor annotation never beats the user's own Pod annotation.
+			svc.Annotations = map[string]string{queueAnnotation: "infer-queue"}
+			res := v1.WorkerResources{
+				GPUs: 1, CPU: "8", Memory: "32Gi",
+				RDMAHCA: tt.rdmaHCA, RDMAMode: tt.mode, RDMAAnnotations: tt.annotations,
+			}
+			tmpl := BuildWorkerPodTemplate(svc, roleServing, 1, 1, res, ModelMountSpec{}, false, "")
+
+			if tmpl.Spec.HostNetwork != tt.wantHostNetwork {
+				t.Errorf("hostNetwork = %v, want %v", tmpl.Spec.HostNetwork, tt.wantHostNetwork)
+			}
+			if tmpl.Spec.DNSPolicy != tt.wantDNSPolicy {
+				t.Errorf("dnsPolicy = %q, want %q", tmpl.Spec.DNSPolicy, tt.wantDNSPolicy)
+			}
+			if !reflect.DeepEqual(tmpl.Annotations, tt.wantAnnotations) {
+				t.Errorf("annotations = %v, want %v", tmpl.Annotations, tt.wantAnnotations)
+			}
+			requests := tmpl.Spec.Containers[0].Resources.Requests
+			_, gotRDMA := requests[corev1.ResourceName("rdma/hca")]
+			if gotRDMA != tt.wantRDMA {
+				t.Errorf("rdma/hca requested = %v, want %v", gotRDMA, tt.wantRDMA)
+			}
+		})
 	}
 }
