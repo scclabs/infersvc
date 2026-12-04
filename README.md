@@ -364,6 +364,7 @@ spec:
 
 - 配置 `modelRef.name` 时，控制器读取 `ModelArtifact` 与对应就绪的 `ModelCache`（`status.mountSpec`），将只读 CAS 卷与 `subPath` 挂载到引擎容器（默认 `/models`）。若缓存尚未就绪，`status.phase` 置为 `WarmingCache`。
 - 配置 `modelRef.pvcName` 时，直接挂载指定 PVC，无需安装 ModelHub CRD。
+- 若 `modelRef.name` 解析不到 `ModelArtifact` 且未配置 `pvcName`（ModelHub API 未安装，或引用的对象不存在），控制器不渲染工作负载、不计段：`CacheReady=False / ModelSourceUnavailable`、`phase=Degraded`，`message` 区分这两种原因。
 
 ### 5.3 InstanceType 机型引用
 

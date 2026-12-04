@@ -93,10 +93,11 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
-	mount, cacheReady, cacheMsg, err := r.resolveModelMount(ctx, &svc)
+	resolved, err := r.resolveModelMount(ctx, &svc)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	mount, cacheReady, cacheReason, cacheMsg := resolved.Mount, resolved.Ready, resolved.Reason, resolved.Message
 
 	svc.Status.ObservedGeneration = svc.Generation
 	svc.Status.ActiveModelDigest = mount.ActiveDigest
@@ -162,7 +163,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}
 
-	r.updateServiceStatus(&svc, poolApplied, poolErr, cacheReady, cacheMsg, readyReplicas, desiredPods, billingPods, now)
+	r.updateServiceStatus(&svc, poolApplied, poolErr, cacheReady, cacheReason, cacheMsg, readyReplicas, desiredPods, billingPods, now)
 
 	if !equalServiceStatus(origStatus, &svc.Status) {
 		if err := r.Status().Update(ctx, &svc); err != nil {
@@ -466,6 +467,7 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	poolApplied bool,
 	poolErr error,
 	cacheReady bool,
+	cacheReason string,
 	cacheMsg string,
 	readyReplicas, desiredPods, billingPods int32,
 	now time.Time,
@@ -488,6 +490,11 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	case svc.Spec.DesiredState == v1.DesiredStateStopped:
 		svc.Status.Phase = v1.ServicePhaseStopped
 		svc.Status.Message = "Stopped by user"
+	case !cacheReady && cacheReason == modelSourceUnavailableReason:
+		// Retrying cannot fix an unresolvable model reference, so report a
+		// user-actionable failure instead of a warming state (#77).
+		svc.Status.Phase = v1.ServicePhaseDegraded
+		svc.Status.Message = cacheMsg
 	case !cacheReady:
 		svc.Status.Phase = v1.ServicePhaseWarmingCache
 		svc.Status.Message = cacheMsg
@@ -500,10 +507,14 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	}
 
 	cacheCondStatus := metav1.ConditionTrue
-	cacheReason := "ModelReady"
+	if cacheReason == "" {
+		cacheReason = "ModelReady"
+	}
 	if !cacheReady {
 		cacheCondStatus = metav1.ConditionFalse
-		cacheReason = "WaitingForCache"
+		if cacheReason == "" || cacheReason == "ModelReady" {
+			cacheReason = "WaitingForCache"
+		}
 	}
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 		Type: "CacheReady", Status: cacheCondStatus, Reason: cacheReason,
@@ -541,10 +552,20 @@ func (r *InferenceServiceReconciler) now() time.Time {
 	return time.Now()
 }
 
+// modelMountResult is the resolution of spec.modelRef into a mount. Reason is
+// the CacheReady condition reason to record when Ready is false; Message is the
+// human-readable explanation either way.
+type modelMountResult struct {
+	Mount   inferpack.ModelMountSpec
+	Ready   bool
+	Reason  string
+	Message string
+}
+
 func (r *InferenceServiceReconciler) resolveModelMount(
 	ctx context.Context,
 	svc *v1.InferenceService,
-) (inferpack.ModelMountSpec, bool, string, error) {
+) (modelMountResult, error) {
 	mount := inferpack.ModelMountSpec{
 		PVCName:   svc.Spec.ModelRef.PVCName,
 		SubPath:   svc.Spec.ModelRef.SubPath,
@@ -554,7 +575,8 @@ func (r *InferenceServiceReconciler) resolveModelMount(
 		mount.MountPath = inferpack.DefaultModelMountPath
 	}
 	if svc.Spec.ModelRef.Name == "" {
-		return mount, true, "Direct PVC or container model path configured", nil
+		return modelMountResult{Mount: mount, Ready: true,
+			Message: "Direct PVC or container model path configured"}, nil
 	}
 
 	refNS := svc.Spec.ModelRef.Namespace
@@ -571,11 +593,31 @@ func (r *InferenceServiceReconciler) resolveModelMount(
 		Group: modelDockAPIGroup, Version: modelDockAPIVersion, Kind: "ModelArtifact",
 	})
 	err := reader.Get(ctx, types.NamespacedName{Namespace: refNS, Name: svc.Spec.ModelRef.Name}, art)
-	if isCRDNotInstalled(err) {
-		return mount, true, "ModelHub CRD absent or artifact external; proceeding with direct configuration", nil
-	}
-	if err != nil {
-		return mount, false, err.Error(), err
+	switch {
+	case meta.IsNoMatchError(err):
+		// The ModelHub API is not served. A configured pvcName is a direct
+		// source, so keep rendering; without one there is nothing to mount and
+		// the Pod would CrashLoop on an empty /models (#77).
+		if mount.PVCName != "" {
+			return modelMountResult{Mount: mount, Ready: true,
+				Message: "ModelHub CRD absent or artifact external; proceeding with direct configuration"}, nil
+		}
+		return modelMountResult{Mount: mount, Ready: false, Reason: modelSourceUnavailableReason,
+			Message: fmt.Sprintf("ModelHub API %s/%s is not installed and spec.modelRef.pvcName is empty; "+
+				"ModelArtifact %q cannot be resolved, so no model volume can be mounted",
+				modelDockAPIGroup, modelDockAPIVersion, svc.Spec.ModelRef.Name)}, nil
+	case apierrors.IsNotFound(err):
+		// ModelHub is installed but the referenced artifact does not exist.
+		if mount.PVCName != "" {
+			return modelMountResult{Mount: mount, Ready: true,
+				Message: "ModelHub CRD absent or artifact external; proceeding with direct configuration"}, nil
+		}
+		return modelMountResult{Mount: mount, Ready: false, Reason: modelSourceUnavailableReason,
+			Message: fmt.Sprintf("ModelArtifact %s/%s does not exist and spec.modelRef.pvcName is empty; "+
+				"nothing can be mounted for modelRef.name %q",
+				refNS, svc.Spec.ModelRef.Name, svc.Spec.ModelRef.Name)}, nil
+	case err != nil:
+		return modelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
 	}
 
 	digest, _, _ := unstructured.NestedString(art.Object, "spec", "ociDigest")
@@ -604,12 +646,14 @@ func (r *InferenceServiceReconciler) resolveModelMount(
 			if phase == condReady && claimName != "" {
 				mount.PVCName = claimName
 				mount.SubPath = subPath
-				return mount, true, "Bound ready ModelCache " + c.GetName(), nil
+				return modelMountResult{Mount: mount, Ready: true,
+					Message: "Bound ready ModelCache " + c.GetName()}, nil
 			}
-			return mount, false, "Waiting for ModelCache " + c.GetName() + " to become Ready", nil
+			return modelMountResult{Mount: mount, Ready: false,
+				Message: "Waiting for ModelCache " + c.GetName() + " to become Ready"}, nil
 		}
 	}
-	return mount, true, "ModelArtifact resolved", nil
+	return modelMountResult{Mount: mount, Ready: true, Message: "ModelArtifact resolved"}, nil
 }
 
 func (r *InferenceServiceReconciler) countActiveLoRAs(ctx context.Context, svc *v1.InferenceService) (int32, error) {

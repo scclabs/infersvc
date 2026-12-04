@@ -32,6 +32,11 @@ const (
 	condReady           = "Ready"
 	modelDockAPIGroup   = "modelhub.scclabs.dev"
 	modelDockAPIVersion = "v1alpha1"
+	// modelSourceUnavailableReason is the CacheReady reason for a modelRef.name
+	// that resolves to no ModelArtifact while no pvcName fallback is configured
+	// (#77). It is distinct from WaitingForCache: retrying will not help until
+	// the user fixes the reference or installs ModelHub.
+	modelSourceUnavailableReason = "ModelSourceUnavailable"
 )
 
 func serverSideApply(ctx context.Context, c client.Client, obj client.Object) error {
