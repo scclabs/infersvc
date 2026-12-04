@@ -25,15 +25,15 @@ spec:
       type: string
     - jsonPath: .spec.cpu
       name: CPU
-      type: integer
+      type: string
     - jsonPath: .spec.memory
       name: Memory
       type: string
     - jsonPath: .spec.gpu
       name: GPU
       type: integer
-    - jsonPath: .spec.gpuType
-      name: GPUType
+    - jsonPath: .spec.gpuModel
+      name: GPUModel
       type: string
     - jsonPath: .status.phase
       name: Phase
@@ -65,10 +65,12 @@ spec:
             description: spec defines the desired state of InstanceType.
             properties:
               cpu:
-                description: cpu is the requested CPU cores.
-                format: int32
-                minimum: 1
-                type: integer
+                anyOf:
+                - type: integer
+                - type: string
+                description: cpu is the requested CPU cores, an int or a resource
+                  quantity such as "64".
+                x-kubernetes-int-or-string: true
               displayName:
                 description: displayName is the human-readable console label, e.g.
                   "8×H800 (112C / 960Gi)".
@@ -87,9 +89,8 @@ spec:
                 format: int32
                 minimum: 0
                 type: integer
-              gpuType:
-                description: gpuType is the accelerator model, e.g. H800 | A100 |
-                  RTX-5090.
+              gpuModel:
+                description: gpuModel is the accelerator model slug, e.g. rtx-4090.
                 type: string
               memory:
                 description: memory is the requested memory, either a plain byte count
@@ -102,35 +103,53 @@ spec:
                 description: nodeSelector pins the flavor to matching nodes.
                 type: object
               rdma:
-                description: rdma requests one RDMA device via the rdma/hca extended
-                  resource.
-                type: boolean
+                description: rdma declares the RDMA transport this flavor needs.
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    type: object
+                  mode:
+                    description: mode is HostNetwork | Multus | IB.
+                    type: string
+                  resources:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      x-kubernetes-int-or-string: true
+                    description: resources lists the extended resources requested,
+                      e.g. rdma/hca.
+                    type: object
+                type: object
               systemDiskGiB:
                 description: systemDiskGiB is the persistent system disk size for
                   interactive sandboxes/devboxes.
                 format: int32
                 minimum: 0
                 type: integer
-              toleration:
-                description: toleration carries the pool/bare-metal toleration this
+              tolerations:
+                description: tolerations are the pool/bare-metal tolerations this
                   flavor requires.
-                properties:
-                  effect:
-                    enum:
-                    - NoSchedule
-                    - PreferNoSchedule
-                    - NoExecute
-                    type: string
-                  key:
-                    type: string
-                  operator:
-                    enum:
-                    - Equal
-                    - Exists
-                    type: string
-                  value:
-                    type: string
-                type: object
+                items:
+                  properties:
+                    effect:
+                      enum:
+                      - NoSchedule
+                      - PreferNoSchedule
+                      - NoExecute
+                      type: string
+                    key:
+                      type: string
+                    operator:
+                      enum:
+                      - Equal
+                      - Exists
+                      type: string
+                    value:
+                      type: string
+                  type: object
+                type: array
             required:
             - cpu
             - memory
