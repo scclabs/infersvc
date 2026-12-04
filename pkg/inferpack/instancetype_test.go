@@ -17,6 +17,8 @@ limitations under the License.
 package inferpack
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -35,39 +37,176 @@ func flavorTestObject(spec map[string]any) *unstructured.Unstructured {
 	}}
 }
 
+// gpuToleration is the pool toleration used across the cases below.
+var gpuToleration = corev1.Toleration{
+	Key: "nvidia.com/gpu", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule,
+}
+
 func TestParseInstanceType(t *testing.T) {
-	shape, err := ParseInstanceType(flavorTestObject(map[string]any{
-		"cpu":          int64(32),
-		"memory":       "256Gi",
-		"gpu":          int64(1),
-		"gpuType":      "h100",
-		"rdma":         true,
-		"nodeSelector": map[string]any{"scclabs.dev/pool": "bare-metal"},
-		"toleration": map[string]any{
-			"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule",
+	tests := []struct {
+		name string
+		spec map[string]any
+		want InstanceTypeShape
+	}{
+		{
+			// The shape workspace 0.14.2 actually stores (issue #78).
+			name: "workspace 0.14.2 shape",
+			spec: map[string]any{
+				"cpu":          "64",
+				"memory":       "256Gi",
+				"gpu":          int64(8),
+				"gpuModel":     "rtx-4090",
+				"nodeSelector": map[string]any{"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-4090"},
+				"rdma": map[string]any{
+					"mode":        "HostNetwork",
+					"resources":   map[string]any{"rdma/hca": int64(1)},
+					"annotations": map[string]any{"rdma.example.com/device": "mlx5_0"},
+				},
+				"tolerations": []any{map[string]any{
+					"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule",
+				}},
+			},
+			want: InstanceTypeShape{
+				CPU:          "64",
+				Memory:       "256Gi",
+				GPUs:         8,
+				GPUModel:     "rtx-4090",
+				RDMA:         true,
+				RDMAHCA:      1,
+				NodeSelector: map[string]string{"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-4090"},
+				Tolerations:  []corev1.Toleration{gpuToleration},
+			},
 		},
-	}))
-	if err != nil {
-		t.Fatalf("ParseInstanceType: %v", err)
+		{
+			name: "int cpu keeps its decimal form",
+			spec: map[string]any{"cpu": int64(32)},
+			want: InstanceTypeShape{CPU: "32"},
+		},
+		{
+			name: "cpu quantity is inherited verbatim",
+			spec: map[string]any{"cpu": "2250m"},
+			want: InstanceTypeShape{CPU: "2250m"},
+		},
+		{
+			name: "empty flavor constrains nothing",
+			spec: map[string]any{},
+			want: InstanceTypeShape{},
+		},
+		{
+			name: "rdma object without resources is still enabled",
+			spec: map[string]any{"rdma": map[string]any{"mode": "Multus"}},
+			want: InstanceTypeShape{RDMA: true},
+		},
+		{
+			name: "rdma resources without rdma/hca keeps the default count",
+			spec: map[string]any{"rdma": map[string]any{
+				"resources": map[string]any{"other.example.com/hca": int64(2)},
+			}},
+			want: InstanceTypeShape{RDMA: true},
+		},
+		{
+			name: "rdma/hca quantity string",
+			spec: map[string]any{"rdma": map[string]any{
+				"resources": map[string]any{"rdma/hca": "2"},
+			}},
+			want: InstanceTypeShape{RDMA: true, RDMAHCA: 2},
+		},
+		{
+			name: "legacy boolean rdma",
+			spec: map[string]any{"rdma": true},
+			want: InstanceTypeShape{RDMA: true},
+		},
+		{
+			name: "legacy gpuType and singular toleration",
+			spec: map[string]any{
+				"gpuType": "h100",
+				"toleration": map[string]any{
+					"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule",
+				},
+			},
+			want: InstanceTypeShape{GPUModel: "h100", Tolerations: []corev1.Toleration{gpuToleration}},
+		},
+		{
+			name: "gpuModel wins over legacy gpuType",
+			spec: map[string]any{"gpuModel": "rtx-4090", "gpuType": "h100"},
+			want: InstanceTypeShape{GPUModel: "rtx-4090"},
+		},
+		{
+			name: "toleration list wins over the singular fallback",
+			spec: map[string]any{
+				"toleration": map[string]any{"key": "legacy", "operator": "Exists"},
+				"tolerations": []any{
+					map[string]any{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
+				},
+			},
+			want: InstanceTypeShape{Tolerations: []corev1.Toleration{gpuToleration}},
+		},
+		{
+			name: "duplicate tolerations collapse",
+			spec: map[string]any{"tolerations": []any{
+				map[string]any{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
+				map[string]any{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
+				map[string]any{"key": "scclabs.dev/bare-metal", "operator": "Exists"},
+			}},
+			want: InstanceTypeShape{Tolerations: []corev1.Toleration{
+				gpuToleration,
+				{Key: "scclabs.dev/bare-metal", Operator: corev1.TolerationOpExists},
+			}},
+		},
+		{
+			// An empty key tolerates every taint; never inherit that silently.
+			name: "toleration without a key is dropped",
+			spec: map[string]any{"tolerations": []any{
+				map[string]any{"operator": "Exists"},
+			}},
+			want: InstanceTypeShape{},
+		},
+		{
+			name: "zero cpu leaves the workers unconstrained",
+			spec: map[string]any{"cpu": int64(0)},
+			want: InstanceTypeShape{},
+		},
 	}
-	if shape.CPU != 32 || shape.GPUs != 1 || shape.GPUModel != "h100" || !shape.RDMA {
-		t.Fatalf("shape = %+v", shape)
-	}
-	if shape.Memory != "256Gi" {
-		t.Fatalf("memory = %q", shape.Memory)
-	}
-	if shape.NodeSelector["scclabs.dev/pool"] != "bare-metal" {
-		t.Fatalf("nodeSelector = %v", shape.NodeSelector)
-	}
-	if shape.Toleration == nil || shape.Toleration.Key != "nvidia.com/gpu" ||
-		shape.Toleration.Operator != corev1.TolerationOpExists || shape.Toleration.Effect != corev1.TaintEffectNoSchedule {
-		t.Fatalf("toleration = %+v", shape.Toleration)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shape, err := ParseInstanceType(flavorTestObject(tt.spec))
+			if err != nil {
+				t.Fatalf("ParseInstanceType: %v", err)
+			}
+			if !reflect.DeepEqual(shape, tt.want) {
+				t.Fatalf("shape = %+v, want %+v", shape, tt.want)
+			}
+		})
 	}
 }
 
-func TestParseInstanceTypeRejectsInvalidMemory(t *testing.T) {
-	if _, err := ParseInstanceType(flavorTestObject(map[string]any{"memory": "lots"})); err == nil {
-		t.Fatal("invalid spec.memory accepted")
+func TestParseInstanceTypeRejectsInvalidInput(t *testing.T) {
+	tests := []struct {
+		name    string
+		spec    map[string]any
+		wantSub string
+	}{
+		{name: "memory", spec: map[string]any{"memory": "lots"}, wantSub: "spec.memory"},
+		{name: "cpu string", spec: map[string]any{"cpu": "many"}, wantSub: "spec.cpu"},
+		{name: "cpu type", spec: map[string]any{"cpu": true}, wantSub: "spec.cpu"},
+		{name: "rdma type", spec: map[string]any{"rdma": "yes"}, wantSub: "spec.rdma"},
+		{name: "rdma/hca fractional", spec: map[string]any{"rdma": map[string]any{
+			"resources": map[string]any{"rdma/hca": "1.5"},
+		}}, wantSub: "rdma/hca"},
+		{name: "rdma/hca negative", spec: map[string]any{"rdma": map[string]any{
+			"resources": map[string]any{"rdma/hca": "-1"},
+		}}, wantSub: "rdma/hca"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseInstanceType(flavorTestObject(tt.spec))
+			if err == nil {
+				t.Fatalf("invalid %s accepted", tt.name)
+			}
+			if !strings.Contains(err.Error(), tt.wantSub) {
+				t.Fatalf("error %q does not mention %q", err, tt.wantSub)
+			}
+		})
 	}
 	if _, err := ParseInstanceType(nil); err == nil {
 		t.Fatal("nil object accepted")
@@ -90,27 +229,28 @@ func TestApplyInstanceTypeShape(t *testing.T) {
 		},
 	}
 	changed := ApplyInstanceTypeShape(svc, InstanceTypeShape{
-		CPU:          32,
+		CPU:          "64",
 		Memory:       "256Gi",
 		GPUs:         1,
 		GPUModel:     "h100",
 		RDMA:         true,
+		RDMAHCA:      2,
 		NodeSelector: map[string]string{"scclabs.dev/pool": "bare-metal", "gpu-class": "h100"},
-		Toleration:   &corev1.Toleration{Key: "gpu", Operator: corev1.TolerationOpExists},
+		Tolerations:  []corev1.Toleration{{Key: "gpu", Operator: corev1.TolerationOpExists}},
 	})
 	if !changed {
 		t.Fatal("shape application reported no change")
 	}
 
 	worker := svc.Spec.Topology.ResourcesPerWorker
-	if worker.CPU != "32" || worker.Memory != "256Gi" || worker.GPUs != 1 || worker.GPUModel != "h100" {
+	if worker.CPU != "64" || worker.Memory != "256Gi" || worker.GPUs != 1 || worker.GPUModel != "h100" {
 		t.Fatalf("worker = %+v", worker)
 	}
 	// /dev/shm is the workload's own ratio; the flavor never overrides it.
-	if worker.RDMAHCA != 1 || worker.ShmRatio != "" {
-		t.Fatalf("rdma/shm = %d/%q, want 1/\"\"", worker.RDMAHCA, worker.ShmRatio)
+	if worker.RDMAHCA != 2 || worker.ShmRatio != "" {
+		t.Fatalf("rdma/shm = %d/%q, want 2/\"\"", worker.RDMAHCA, worker.ShmRatio)
 	}
-	if got := svc.Spec.Topology.PrefillPool.ResourcesPerWorker; got.GPUs != 1 || got.CPU != "32" {
+	if got := svc.Spec.Topology.PrefillPool.ResourcesPerWorker; got.GPUs != 1 || got.CPU != "64" {
 		t.Fatalf("prefill pool = %+v, want the flavor inherited", got)
 	}
 	if got := svc.Spec.Topology.DecodePool.ResourcesPerWorker; got.CPU != "64" || got.GPUs != 0 {
@@ -121,10 +261,51 @@ func TestApplyInstanceTypeShape(t *testing.T) {
 		svc.Spec.Scheduling.NodeSelector["gpu-class"] != "h100" {
 		t.Fatalf("nodeSelector = %v", svc.Spec.Scheduling.NodeSelector)
 	}
-	if len(svc.Spec.Scheduling.Tolerations) != 2 || svc.Spec.Scheduling.Tolerations[0].Key != "gpu" {
-		t.Fatalf("tolerations = %+v", svc.Spec.Scheduling.Tolerations)
+	// Explicit tolerations stay first; the flavor's entry is appended.
+	want := []corev1.Toleration{
+		{Key: "maintenance", Operator: corev1.TolerationOpExists},
+		{Key: "gpu", Operator: corev1.TolerationOpExists},
 	}
+	if !reflect.DeepEqual(svc.Spec.Scheduling.Tolerations, want) {
+		t.Fatalf("tolerations = %+v, want %+v", svc.Spec.Scheduling.Tolerations, want)
+	}
+}
 
+func TestApplyInstanceTypeShapeKeepsExplicitRDMA(t *testing.T) {
+	svc := &v1.InferenceService{}
+	svc.Spec.Topology.ResourcesPerWorker.RDMAHCA = 4
+	ApplyInstanceTypeShape(svc, InstanceTypeShape{RDMA: true, RDMAHCA: 1})
+	if got := svc.Spec.Topology.ResourcesPerWorker.RDMAHCA; got != 4 {
+		t.Fatalf("rdmaHCA = %d, want the explicit 4 kept", got)
+	}
+}
+
+func TestApplyInstanceTypeShapeDefaultsRDMAToOne(t *testing.T) {
+	svc := &v1.InferenceService{}
+	ApplyInstanceTypeShape(svc, InstanceTypeShape{RDMA: true})
+	if got := svc.Spec.Topology.ResourcesPerWorker.RDMAHCA; got != 1 {
+		t.Fatalf("rdmaHCA = %d, want the 1 default", got)
+	}
+}
+
+func TestApplyInstanceTypeShapeDedupesTolerations(t *testing.T) {
+	svc := &v1.InferenceService{}
+	svc.Spec.Scheduling.Tolerations = []corev1.Toleration{
+		{Key: "gpu", Operator: corev1.TolerationOpExists},
+		{Key: "gpu", Operator: corev1.TolerationOpExists},
+	}
+	ApplyInstanceTypeShape(svc, InstanceTypeShape{Tolerations: []corev1.Toleration{
+		{Key: "gpu", Operator: corev1.TolerationOpExists},
+		{Key: "gpu", Operator: corev1.TolerationOpExists},
+		{Key: "bare-metal", Operator: corev1.TolerationOpExists},
+	}})
+	want := []corev1.Toleration{
+		{Key: "gpu", Operator: corev1.TolerationOpExists},
+		{Key: "bare-metal", Operator: corev1.TolerationOpExists},
+	}
+	if !reflect.DeepEqual(svc.Spec.Scheduling.Tolerations, want) {
+		t.Fatalf("tolerations = %+v, want %+v", svc.Spec.Scheduling.Tolerations, want)
+	}
 }
 
 func TestApplyInstanceTypeShapeSkipsPoolsWithTheirOwnShape(t *testing.T) {
@@ -140,7 +321,7 @@ func TestApplyInstanceTypeShapeSkipsPoolsWithTheirOwnShape(t *testing.T) {
 			},
 		},
 	}
-	ApplyInstanceTypeShape(svc, InstanceTypeShape{CPU: 32, Memory: "256Gi", GPUs: 1, GPUModel: "h100"})
+	ApplyInstanceTypeShape(svc, InstanceTypeShape{CPU: "32", Memory: "256Gi", GPUs: 1, GPUModel: "h100"})
 
 	if got := svc.Spec.Topology.PrefillPool.ResourcesPerWorker; got.CPU != "32" || got.Memory != "256Gi" || got.GPUs != 1 {
 		t.Fatalf("prefill pool = %+v, want the flavor inherited", got)
@@ -153,9 +334,12 @@ func TestApplyInstanceTypeShapeSkipsPoolsWithTheirOwnShape(t *testing.T) {
 func TestApplyInstanceTypeShapeIsIdempotent(t *testing.T) {
 	svc := &v1.InferenceService{}
 	shape := InstanceTypeShape{
-		CPU: 8, Memory: "32Gi", GPUs: 1, GPUModel: "h100",
+		CPU: "8", Memory: "32Gi", GPUs: 1, GPUModel: "h100",
 		NodeSelector: map[string]string{"pool": "a"},
-		Toleration:   &corev1.Toleration{Key: "gpu", Operator: corev1.TolerationOpExists},
+		Tolerations: []corev1.Toleration{
+			{Key: "gpu", Operator: corev1.TolerationOpExists},
+			{Key: "bare-metal", Operator: corev1.TolerationOpExists},
+		},
 	}
 	if !ApplyInstanceTypeShape(svc, shape) {
 		t.Fatal("first application reported no change")
@@ -163,20 +347,63 @@ func TestApplyInstanceTypeShapeIsIdempotent(t *testing.T) {
 	if ApplyInstanceTypeShape(svc, shape) {
 		t.Fatal("second application reported a change")
 	}
-	if len(svc.Spec.Scheduling.Tolerations) != 1 {
-		t.Fatalf("tolerations = %+v, want the flavor entry once", svc.Spec.Scheduling.Tolerations)
+	if len(svc.Spec.Scheduling.Tolerations) != 2 {
+		t.Fatalf("tolerations = %+v, want each flavor entry once", svc.Spec.Scheduling.Tolerations)
 	}
 }
 
 func TestSchedulingSelector(t *testing.T) {
-	svc := &v1.InferenceService{}
-	if got := SchedulingSelector(svc, v1.WorkerResources{}); got != nil {
-		t.Fatalf("empty scheduling rendered %v, want nil", got)
+	tests := []struct {
+		name     string
+		explicit map[string]string
+		res      v1.WorkerResources
+		want     map[string]string
+	}{
+		{
+			name: "nothing to select on",
+			res:  v1.WorkerResources{},
+			want: nil,
+		},
+		{
+			// The flavor's nodeSelector (already merged into spec.scheduling)
+			// wins; a slug is never substituted for the product label.
+			name:     "slug gpuModel adds no product label",
+			explicit: map[string]string{"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-4090"},
+			res:      v1.WorkerResources{GPUModel: "rtx-4090"},
+			want:     map[string]string{"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-4090"},
+		},
+		{
+			name: "lowercase slug is not a label value",
+			res:  v1.WorkerResources{GPUModel: "h100"},
+			want: nil,
+		},
+		{
+			name:     "explicit product label wins over a derivable model",
+			explicit: map[string]string{"zone": "z1", "nvidia.com/gpu.product": "explicit"},
+			res:      v1.WorkerResources{GPUModel: "NVIDIA-H100-80GB-HBM3"},
+			want:     map[string]string{"zone": "z1", "nvidia.com/gpu.product": "explicit"},
+		},
+		{
+			name: "product-shaped model is derived",
+			res:  v1.WorkerResources{GPUModel: "NVIDIA-H100-80GB-HBM3"},
+			want: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3"},
+		},
+		{
+			// NFD keeps the vendor's capitalization; this is a real label value.
+			name: "Tesla-style product name is derived",
+			res:  v1.WorkerResources{GPUModel: "Tesla-T4"},
+			want: map[string]string{"nvidia.com/gpu.product": "Tesla-T4"},
+		},
 	}
-	svc.Spec.Scheduling.NodeSelector = map[string]string{"zone": "z1", "nvidia.com/gpu.product": "explicit"}
-	got := SchedulingSelector(svc, v1.WorkerResources{GPUModel: "h100"})
-	if got["zone"] != "z1" || got["nvidia.com/gpu.product"] != "explicit" {
-		t.Fatalf("selector = %v, want explicit entries to win", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &v1.InferenceService{}
+			svc.Spec.Scheduling.NodeSelector = tt.explicit
+			got := SchedulingSelector(svc, tt.res)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("selector = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -191,13 +418,14 @@ func TestWorkerPodsCarryScheduling(t *testing.T) {
 			},
 		},
 	}
-	svc.Spec.Topology.ResourcesPerWorker.GPUModel = "h100"
+	svc.Spec.Topology.ResourcesPerWorker.GPUModel = "NVIDIA-H100-80GB-HBM3"
 	deps := RenderDeployments(svc, ModelMountSpec{})
 	if len(deps) == 0 {
 		t.Fatal("no deployments rendered")
 	}
 	pod := deps[0].Spec.Template.Spec
-	if pod.NodeSelector["pool"] != "a" || pod.NodeSelector["nvidia.com/gpu.product"] != "h100" {
+	if pod.NodeSelector["pool"] != "a" ||
+		pod.NodeSelector["nvidia.com/gpu.product"] != "NVIDIA-H100-80GB-HBM3" {
 		t.Fatalf("nodeSelector = %v", pod.NodeSelector)
 	}
 	if len(pod.Tolerations) != 1 || pod.Tolerations[0].Key != "gpu" {

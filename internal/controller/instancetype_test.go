@@ -24,6 +24,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -33,21 +34,31 @@ import (
 )
 
 // instanceTypeFixture is the cluster-scoped flavor the specs below reference.
-// Its shape deliberately differs from the CRD defaults so the assertions prove
-// the flavor wins.
-func instanceTypeFixture(name string, cpu, gpu int64) *unstructured.Unstructured {
+// It mirrors the object workspace 0.14.2 stores (int-or-string cpu kept as a
+// string, gpuModel, an rdma object, a tolerations list), and its shape
+// deliberately differs from the CRD defaults so the assertions prove the flavor
+// wins.
+func instanceTypeFixture(name, cpu string, gpu int64) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "workspace.scclabs.dev/v1alpha1",
 		"kind":       "InstanceType",
 		"metadata":   map[string]any{"name": name},
 		"spec": map[string]any{
-			"cpu":          cpu,
-			"memory":       "256Gi",
-			"gpu":          gpu,
-			"gpuType":      "h100",
-			"nodeSelector": map[string]any{"scclabs.dev/pool": "bare-metal"},
-			"toleration": map[string]any{
-				"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule",
+			"cpu":      cpu,
+			"memory":   "256Gi",
+			"gpu":      gpu,
+			"gpuModel": "rtx-4090",
+			"nodeSelector": map[string]any{
+				"scclabs.dev/pool":       "bare-metal",
+				"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-4090",
+			},
+			"rdma": map[string]any{
+				"mode":      "HostNetwork",
+				"resources": map[string]any{"rdma/hca": int64(1)},
+			},
+			"tolerations": []any{
+				map[string]any{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
+				map[string]any{"key": "scclabs.dev/bare-metal", "operator": "Exists"},
 			},
 		},
 	}}
@@ -62,7 +73,7 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 
 	BeforeEach(func() {
 		instanceTypeCounter++
-		flavor = instanceTypeFixture(fmt.Sprintf("flavor-%d-%d", GinkgoRandomSeed(), instanceTypeCounter), 32, 1)
+		flavor = instanceTypeFixture(fmt.Sprintf("flavor-%d-%d", GinkgoRandomSeed(), instanceTypeCounter), "64", 8)
 		Expect(k8sClient.Create(ctx, flavor)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, flavor) })
 	})
@@ -87,17 +98,24 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 
 		container := dep.Spec.Template.Spec.Containers[0]
-		Expect(container.Resources.Requests.Cpu().String()).To(Equal("32"))
+		Expect(container.Resources.Requests.Cpu().String()).To(Equal("64"))
 		Expect(container.Resources.Requests.Memory().String()).To(Equal("256Gi"))
 		gpu := container.Resources.Requests[corev1.ResourceName("nvidia.com/gpu")]
-		Expect(gpu.Value()).To(Equal(int64(1)))
+		Expect(gpu.Value()).To(Equal(int64(8)))
+		Expect(container.Resources.Requests).To(HaveKeyWithValue(
+			corev1.ResourceName("rdma/hca"), resource.MustParse("1")))
 
 		podSpec := dep.Spec.Template.Spec
 		Expect(podSpec.NodeSelector).To(HaveKeyWithValue("scclabs.dev/pool", "bare-metal"))
 		Expect(podSpec.NodeSelector).To(HaveKeyWithValue("topology.kubernetes.io/zone", "z1"))
-		Expect(podSpec.NodeSelector).To(HaveKeyWithValue("nvidia.com/gpu.product", "h100"))
+		// The flavor's own nodeSelector wins over the gpuModel slug.
+		Expect(podSpec.NodeSelector).To(HaveKeyWithValue("nvidia.com/gpu.product", "NVIDIA-GeForce-RTX-4090"))
+		Expect(podSpec.HostNetwork).To(BeTrue(), "rdma mode HostNetwork must reach the pod spec")
 		Expect(podSpec.Tolerations).To(ContainElement(corev1.Toleration{
 			Key: "nvidia.com/gpu", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule,
+		}))
+		Expect(podSpec.Tolerations).To(ContainElement(corev1.Toleration{
+			Key: "scclabs.dev/bare-metal", Operator: corev1.TolerationOpExists,
 		}))
 		Expect(dep.Spec.Template.Labels).To(HaveKeyWithValue(v1.LabelInstanceType, flavor.GetName()))
 
