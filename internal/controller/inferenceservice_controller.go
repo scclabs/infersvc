@@ -419,8 +419,14 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 		// Nothing is billed while stopped.
 		billReplicas = 0
 	}
-	svc.Status.Segments = inferpack.SyncBillingSegments(
+	segments, dropped := inferpack.SyncBillingSegments(
 		svc.Status.Segments, billReplicas, svc.Spec.PricePerReplicaHour, metav1.NewTime(now))
+	svc.Status.Segments = segments
+	// Accumulate, never overwrite: the segments counted here are already gone
+	// from the ledger, so a repeated reconcile over the trimmed window reports
+	// a zero delta and the stored total stays correct.
+	svc.Status.BillingTotals.ReplicaSeconds += dropped.ReplicaSeconds
+	svc.Status.BillingTotals.DroppedSegments += dropped.DroppedSegments
 
 	switch {
 	case svc.Spec.DesiredState == v1.DesiredStateStopped:

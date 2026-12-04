@@ -392,21 +392,25 @@ type InferSchedulingSpec struct {
 
 // InferenceServiceStatus reports observed compilation, llm-d endpoints, and billing segments.
 type InferenceServiceStatus struct {
-	Phase              ServicePhase       `json:"phase,omitempty"`
-	Message            string             `json:"message,omitempty"`
-	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
-	ActiveModelDigest  string             `json:"activeModelDigest,omitempty"`
-	InstanceType       string             `json:"instanceType,omitempty"`
-	BoundModelCache    string             `json:"boundModelCache,omitempty"`
-	InferencePoolName  string             `json:"inferencePoolName,omitempty"`
-	EPPServiceEndpoint string             `json:"eppServiceEndpoint,omitempty"`
-	ReadyReplicas      int32              `json:"readyReplicas,omitempty"`
-	DesiredReplicas    int32              `json:"desiredReplicas,omitempty"`
-	ActiveLoRABindings int32              `json:"activeLoRABindings,omitempty"`
-	CurrentRevision    string             `json:"currentRevision,omitempty"`
-	CanaryRevision     string             `json:"canaryRevision,omitempty"`
-	Segments           []BillingSegment   `json:"segments,omitempty"`
-	Conditions         []metav1.Condition `json:"conditions,omitempty"`
+	Phase              ServicePhase     `json:"phase,omitempty"`
+	Message            string           `json:"message,omitempty"`
+	ObservedGeneration int64            `json:"observedGeneration,omitempty"`
+	ActiveModelDigest  string           `json:"activeModelDigest,omitempty"`
+	InstanceType       string           `json:"instanceType,omitempty"`
+	BoundModelCache    string           `json:"boundModelCache,omitempty"`
+	InferencePoolName  string           `json:"inferencePoolName,omitempty"`
+	EPPServiceEndpoint string           `json:"eppServiceEndpoint,omitempty"`
+	ReadyReplicas      int32            `json:"readyReplicas,omitempty"`
+	DesiredReplicas    int32            `json:"desiredReplicas,omitempty"`
+	ActiveLoRABindings int32            `json:"activeLoRABindings,omitempty"`
+	CurrentRevision    string           `json:"currentRevision,omitempty"`
+	CanaryRevision     string           `json:"canaryRevision,omitempty"`
+	Segments           []BillingSegment `json:"segments,omitempty"`
+	// BillingTotals accumulates the segments trimmed from Segments by the
+	// 64-segment cap, so no billed time is lost from the CR.
+	// +optional
+	BillingTotals BillingTotals      `json:"billingTotals,omitempty"`
+	Conditions    []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true

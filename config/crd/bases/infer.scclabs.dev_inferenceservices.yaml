@@ -811,6 +811,25 @@ spec:
                 type: integer
               activeModelDigest:
                 type: string
+              billingTotals:
+                description: |-
+                  BillingTotals accumulates the segments trimmed from Segments by the
+                  64-segment cap, so no billed time is lost from the CR.
+                properties:
+                  droppedSegments:
+                    description: DroppedSegments is the number of segments dropped
+                      from status.segments.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  replicaSeconds:
+                    description: |-
+                      ReplicaSeconds is the sum of (endTime - startTime) * replicaCount, in
+                      whole seconds, over every segment dropped from status.segments.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                type: object
               boundModelCache:
                 type: string
               canaryRevision:
