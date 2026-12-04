@@ -71,6 +71,9 @@ func main() {
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
+		// The Pod informer is limited to operator-managed Pods; the controller
+		// watches them to open and close billing segments promptly (#70).
+		Cache: controller.CacheOptions(),
 		Metrics: metricsserver.Options{
 			BindAddress: metricsAddr,
 			TLSOpts:     tlsOpts,

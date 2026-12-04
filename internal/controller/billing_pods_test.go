@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"fmt"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -32,7 +31,9 @@ import (
 
 // Issue #65: metering bills the Pods that actually exist, so the status ledger
 // must use the same base. The desired count only drives rollout and phase.
-var _ = Describe("Billing base counts existing Pods (issue #65)", func() {
+// Issue #70: Pod create, phase change and delete must trigger reconciliation
+// by themselves; the test never pokes the InferenceService.
+var _ = Describe("Billing base counts existing Pods (issues #65, #70)", func() {
 	const (
 		ns      = "default"
 		svcName = "billing-pods"
@@ -57,17 +58,15 @@ var _ = Describe("Billing base counts existing Pods (issue #65)", func() {
 
 		By("charging nothing while desired is 2 but no Pod exists")
 		Eventually(func(g Gomega) {
-			pokeInferenceService(g, key)
 			cur := getInferenceServiceByKey(key)
 			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(2)))
 			g.Expect(cur.Status.Segments).To(BeEmpty(), "desired replicas must not be billed before a Pod exists")
 		}, testTimeout, testInterval).Should(Succeed())
 
-		By("opening a segment for one Pending serving Pod")
+		By("opening a segment for one Pending serving Pod without poking the service")
 		createTestPod("billing-pending", svcName, "serving", corev1.PodPending)
 		var pendingStart metav1.Time
 		Eventually(func(g Gomega) {
-			pokeInferenceService(g, key)
 			cur := getInferenceServiceByKey(key)
 			g.Expect(cur.Status.Segments).To(HaveLen(1))
 			last := cur.Status.Segments[len(cur.Status.Segments)-1]
@@ -79,7 +78,6 @@ var _ = Describe("Billing base counts existing Pods (issue #65)", func() {
 		By("keeping the same segment when the Pod turns Running")
 		setTestPodPhase("billing-pending", corev1.PodRunning)
 		Eventually(func(g Gomega) {
-			pokeInferenceService(g, key)
 			cur := getInferenceServiceByKey(key)
 			g.Expect(cur.Status.Segments).To(HaveLen(1))
 			last := cur.Status.Segments[len(cur.Status.Segments)-1]
@@ -90,20 +88,18 @@ var _ = Describe("Billing base counts existing Pods (issue #65)", func() {
 
 		By("ignoring EPP Pods, which carry the service label but serve routing")
 		createTestPod("billing-epp", svcName, "epp", corev1.PodRunning)
-		Eventually(func(g Gomega) {
-			pokeInferenceService(g, key)
+		Consistently(func(g Gomega) {
 			cur := getInferenceServiceByKey(key)
 			g.Expect(cur.Status.Segments).To(HaveLen(1))
 			g.Expect(cur.Status.Segments[0].ReplicaCount).To(Equal(int32(1)), "EPP Pods must not be billed")
-		}, testTimeout, testInterval).Should(Succeed())
+		}, 1*time.Second, testInterval).Should(Succeed())
 
-		By("closing the active segment when every Pod is gone")
+		By("closing the active segment when every Pod is gone, without poking the service")
 		for _, name := range []string{"billing-pending", "billing-epp"} {
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
 			Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
 		}
 		Eventually(func(g Gomega) {
-			pokeInferenceService(g, key)
 			cur := getInferenceServiceByKey(key)
 			g.Expect(cur.Status.Segments).To(HaveLen(1))
 			g.Expect(cur.Status.Segments[0].EndTime).NotTo(BeNil(), "no Pods left means no open billing segment")
@@ -111,32 +107,23 @@ var _ = Describe("Billing base counts existing Pods (issue #65)", func() {
 	})
 })
 
-// pokeInferenceService writes a unique annotation so the reconciler runs even
-// though Pods are not watched.
-func pokeInferenceService(g Gomega, key types.NamespacedName) {
-	var cur v1.InferenceService
-	g.Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
-	if cur.Annotations == nil {
-		cur.Annotations = map[string]string{}
-	}
-	cur.Annotations["test.scclabs.dev/poke"] = fmt.Sprintf("%d", time.Now().UnixNano())
-	g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
-}
-
 func getInferenceServiceByKey(key types.NamespacedName) *v1.InferenceService {
 	var cur v1.InferenceService
 	Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
 	return &cur
 }
 
+// createTestPod creates a Pod labeled the way the controller renders workload
+// Pods (managed-by plus service and role), so the restricted Pod cache sees it.
 func createTestPod(name, service, role string, phase corev1.PodPhase) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: "default",
 			Labels: map[string]string{
-				v1.LabelService: service,
-				v1.LabelRole:    role,
+				v1.LabelManagedBy: v1.ManagedBy,
+				v1.LabelService:   service,
+				v1.LabelRole:      role,
 			},
 		},
 		Spec: corev1.PodSpec{
