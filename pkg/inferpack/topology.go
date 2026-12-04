@@ -78,15 +78,18 @@ const (
 	multiNodeLeader multiNodeRole = v1.LabelLWSNodeLeader
 	multiNodeWorker multiNodeRole = v1.LabelLWSNodeWorker
 
-	// The kubelet expands $(VAR) in container args from the container env. LWS injects
-	// these three variables into every container through its mutating Pod webhook, so
-	// the rendered template keeps the literal placeholders instead of one Pod's identity.
-	lwsGroupSizeArg     = "--nnodes=$(LWS_GROUP_SIZE)"
-	lwsWorkerIndexArg   = "--node-rank=$(LWS_WORKER_INDEX)"
-	lwsLeaderAddressArg = "--master-addr=$(LWS_LEADER_ADDRESS)"
-	// vLLM v0.11.1+ requires the mp backend for --nnodes > 1; Ray is not used (#59).
-	lwsExecutorBackendArg = "--distributed-executor-backend=mp"
-	lwsHeadlessArg        = "--headless"
+	// rayPort is the GCS port the MultiNode leader opens for the rest of its group.
+	rayPort = "6379"
+
+	// rayExecutorBackendArg selects Ray for multi-node inference: vLLM's mp executor
+	// only supports multi-node data parallelism, not the TP×PP layout MultiNode renders,
+	// so the group must run on Ray (#74).
+	rayExecutorBackendArg = "--distributed-executor-backend=ray"
+	// rayWorkerScript joins the leader's Ray cluster and blocks, running no vLLM. The
+	// address uses the kubelet $(VAR) form on purpose: LWS injects LWS_LEADER_ADDRESS
+	// into every container's env and the kubelet expands the placeholder at Pod start,
+	// so the template keeps the literal placeholder instead of one Pod's identity.
+	rayWorkerScript = "ray start --address=$(LWS_LEADER_ADDRESS):" + rayPort + " --block"
 )
 
 // IsBillingRole reports whether Pods with this serving role are billed by
@@ -187,20 +190,21 @@ func EngineArgs(svc *v1.InferenceService, modelPath string, tp, pp int32) []stri
 	return engineArgs(svc, modelPath, tp, pp, "")
 }
 
-// engineArgs renders the engine CLI arguments. For a MultiNode vLLM group every node
-// joins the same torch.distributed job: the leader serves HTTP and launches the group,
-// while the worker is headless and only runs engine processes. Only vLLM implements this
-// protocol, so SGLang and Triton keep their single-node arguments until their own
-// multi-node modes are wired up. TP stays within a node; PP is the node count.
+// engineArgs renders the engine CLI arguments. For a MultiNode vLLM group only the
+// leader runs the server: it uses the Ray executor backend and the worker template
+// starts no engine at all. Only vLLM implements this protocol, so SGLang and Triton
+// keep their single-node arguments until their own multi-node modes are wired up.
+// TP stays within a node; PP is the node count.
 func engineArgs(svc *v1.InferenceService, modelPath string, tp, pp int32, mn multiNodeRole) []string {
 	if modelPath == "" {
 		modelPath = DefaultModelMountPath
 	}
 	tp = max(tp, 1)
 	pp = max(pp, 1)
-	engineType := svc.Spec.Engine.Type
-	if engineType == "" {
-		engineType = v1.EngineVLLM
+	engineType := effectiveEngineType(svc)
+	if engineType == v1.EngineVLLM && mn == multiNodeWorker {
+		// The worker Pod only joins the Ray cluster; rayWorkerScript is its whole command.
+		return nil
 	}
 
 	var args []string
@@ -242,18 +246,59 @@ func engineArgs(svc *v1.InferenceService, modelPath string, tp, pp int32, mn mul
 		if svc.Spec.RoutingAndCache.CPUOffloadGiB > 0 {
 			args = append(args, "--cpu-offload-gb="+strconv.Itoa(int(svc.Spec.RoutingAndCache.CPUOffloadGiB)))
 		}
-		if mn != "" {
-			// LWS_GROUP_SIZE is the node count, LWS_WORKER_INDEX is 0 for the leader and
-			// 1..n-1 for workers, and LWS_LEADER_ADDRESS is the leader's DNS name.
-			// vLLM v0.11.1 is the first release with --nnodes/--node-rank/--master-addr;
-			// earlier images reject them, so MultiNode requires v0.11.1 or newer.
-			args = append(args, lwsGroupSizeArg, lwsWorkerIndexArg, lwsLeaderAddressArg, lwsExecutorBackendArg)
-			if mn == multiNodeWorker {
-				args = append(args, lwsHeadlessArg)
-			}
+		if mn == multiNodeLeader {
+			// The Ray head node is started by rayLeaderScript before this command runs.
+			args = append(args, rayExecutorBackendArg)
 		}
 	}
 	return append(args, svc.Spec.Engine.ExtraArgs...)
+}
+
+// effectiveEngineType resolves the engine, defaulting to vLLM.
+func effectiveEngineType(svc *v1.InferenceService) v1.EngineType {
+	if svc.Spec.Engine.Type == "" {
+		return v1.EngineVLLM
+	}
+	return svc.Spec.Engine.Type
+}
+
+// rayLeaderScript wraps the vLLM server in the Ray bootstrap: start the head node,
+// wait until every Pod of the group joined the cluster, then exec the server so the
+// kubelet's SIGTERM reaches vLLM instead of the shell.
+//
+// Only $(VAR) is expanded by the kubelet in container command/args, from the container
+// env LWS injects. The script therefore references LWS_GROUP_SIZE as ${LWS_GROUP_SIZE}
+// and uses backticks for command substitution, so the only kubelet placeholder is the
+// one in rayWorkerScript.
+func rayLeaderScript(vllmArgs []string) string {
+	return strings.Join([]string{
+		"ray start --head --port=" + rayPort,
+		"nodes=0",
+		`while [ "${nodes:-0}" -lt "${LWS_GROUP_SIZE}" ]; do`,
+		"  sleep 5",
+		// Count the nodes ray reports under Active:. The head node counts as one, so the
+		// loop exits once all LWS_GROUP_SIZE Pods are visible.
+		"  nodes=`ray status 2>/dev/null | awk " +
+			"'/^Active:/{a=1;next} /^Pending:|^Recent failures:|^Resources/{a=0} " +
+			"a && /^ *[0-9]+ node_/{n++} END{print n+0}'`",
+		"done",
+		"exec vllm serve " + strings.Join(vllmArgs, " "),
+	}, "\n")
+}
+
+// applyMultiNodeCommand wraps the vLLM entrypoint of a MultiNode group in its Ray
+// bootstrap script. Non-vLLM engines have no MultiNode protocol yet and keep their
+// single-node command line.
+func applyMultiNodeCommand(svc *v1.InferenceService, mn multiNodeRole, container *corev1.Container) {
+	if mn == "" || effectiveEngineType(svc) != v1.EngineVLLM {
+		return
+	}
+	container.Command = []string{"/bin/sh", "-c"}
+	if mn == multiNodeWorker {
+		container.Args = []string{rayWorkerScript}
+		return
+	}
+	container.Args = []string{rayLeaderScript(container.Args)}
 }
 
 // RenderDeployments compiles SingleNode (+ optional Canary) or Disaggregated Deployments.
@@ -365,10 +410,10 @@ func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) (*uns
 	pp := max(svc.Spec.Topology.PipelineParallelSize, 1)
 	tp := max(svc.Spec.Topology.TensorParallelSize, 1)
 
-	// The leader runs the OpenAI API server and joins the distributed job as node 0.
-	// Workers run the same engine with --headless and node-rank from LWS_WORKER_INDEX.
-	// They deliberately carry no LabelServing and no HTTP probes: a headless worker
-	// serves nothing, so the container is Ready as soon as it runs, and readiness of the
+	// The leader runs the Ray head node and then the OpenAI API server. Workers only
+	// run `ray start --address=$(LWS_LEADER_ADDRESS)` and no vLLM process (#74).
+	// They deliberately carry no LabelServing and no HTTP probes: a Ray worker serves
+	// nothing, so the container is Ready as soon as it runs, and readiness of the
 	// whole group is summarised by LeaderWorkerSet.status.readyReplicas (in groups).
 	res := svc.Spec.Topology.ResourcesPerWorker
 	leaderTmpl := BuildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, multiNodeLeader)
@@ -540,20 +585,22 @@ func BuildWorkerPodTemplate(
 	}
 
 	readiness, startup := engineHTTPProbes(svc)
+	engineContainer := corev1.Container{
+		Name:           "engine",
+		Image:          svc.Spec.Engine.Image,
+		Args:           engineArgs(svc, mountPath, tp, pp, mn),
+		Ports:          ports,
+		Env:            env,
+		Resources:      corev1.ResourceRequirements{Requests: requests, Limits: limits},
+		VolumeMounts:   mounts,
+		ReadinessProbe: readiness,
+		StartupProbe:   startup,
+	}
+	applyMultiNodeCommand(svc, mn, &engineContainer)
 	podSpec := corev1.PodSpec{
 		ImagePullSecrets: svc.Spec.Engine.ImagePullSecrets,
-		Containers: []corev1.Container{{
-			Name:           "engine",
-			Image:          svc.Spec.Engine.Image,
-			Args:           engineArgs(svc, mountPath, tp, pp, mn),
-			Ports:          ports,
-			Env:            env,
-			Resources:      corev1.ResourceRequirements{Requests: requests, Limits: limits},
-			VolumeMounts:   mounts,
-			ReadinessProbe: readiness,
-			StartupProbe:   startup,
-		}},
-		Volumes: volumes,
+		Containers:       []corev1.Container{engineContainer},
+		Volumes:          volumes,
 	}
 	if useRDMA {
 		podSpec.HostNetwork = true

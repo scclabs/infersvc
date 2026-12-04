@@ -18,6 +18,7 @@ package inferpack
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -26,51 +27,115 @@ import (
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
-// The MultiNode vLLM group must be one distributed run, not N independent servers:
-// every node gets the same LWS-injected flags, and only the worker is headless (#59).
-func TestMultiNodeVLLMLeaderAndWorkerArgs(t *testing.T) {
+// multiNodeVLLMService is a 2-node × 8-GPU vLLM group, the configuration #74 targets.
+func multiNodeVLLMService() *v1.InferenceService {
 	svc := multiNodeService()
 	svc.Spec.Topology.TensorParallelSize = 8
 	svc.Spec.Topology.PipelineParallelSize = 2
 	svc.Spec.Topology.ResourcesPerWorker.GPUs = 8
+	return svc
+}
 
+// The MultiNode vLLM group runs on Ray (#74): the leader starts a Ray head node,
+// waits until every Pod of the group joined, then execs the OpenAI server with the
+// ray executor backend; workers only join the cluster and run no vLLM at all.
+func TestMultiNodeRayLeaderAndWorkerCommands(t *testing.T) {
+	svc := multiNodeVLLMService()
 	lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
-	leader := lwsArgList(t, lws, "leaderTemplate")
-	worker := lwsArgList(t, lws, "workerTemplate")
+	leader := lwsContainers(t, lws, "leaderTemplate")[0]
+	worker := lwsContainers(t, lws, "workerTemplate")[0]
 
-	// $(VAR) is expanded by the kubelet from the container env LWS injects. Render the
-	// literal placeholder; expanding it here would bake one Pod's identity into the template.
+	for name, c := range map[string]map[string]any{"leader": leader, "worker": worker} {
+		if got := containerCommand(t, c); !slices.Equal(got, []string{"/bin/sh", "-c"}) {
+			t.Errorf("%s command = %v, want [/bin/sh -c]", name, got)
+		}
+		if got := len(containerArgs(t, c)); got != 1 {
+			t.Errorf("%s has %d args, want exactly one shell script: %v", name, got, containerArgs(t, c))
+		}
+	}
+
+	script := containerArgs(t, leader)[0]
 	for _, want := range []string{
-		"--nnodes=$(LWS_GROUP_SIZE)",
-		"--node-rank=$(LWS_WORKER_INDEX)",
-		"--master-addr=$(LWS_LEADER_ADDRESS)",
-		"--distributed-executor-backend=mp",
+		"ray start --head --port=6379",
+		"${LWS_GROUP_SIZE}",
+		"exec vllm serve --model=/models",
+		"--served-model-name=" + svc.Name,
+		"--port=8000",
+		"--tensor-parallel-size=8",
+		"--pipeline-parallel-size=2",
+		"--distributed-executor-backend=ray",
 	} {
-		if !slices.Contains(leader, want) {
-			t.Errorf("leader args %v miss %q", leader, want)
-		}
-		if !slices.Contains(worker, want) {
-			t.Errorf("worker args %v miss %q", worker, want)
+		if !strings.Contains(script, want) {
+			t.Errorf("leader script miss %q:\n%s", want, script)
 		}
 	}
-	if slices.Contains(leader, "--headless") {
-		t.Errorf("leader args %v must not contain --headless", leader)
+	// The head node must exist before the server starts, and the server must replace
+	// the shell so the kubelet's SIGTERM reaches vLLM.
+	headAt := strings.Index(script, "ray start --head --port=6379")
+	serveAt := strings.Index(script, "exec vllm serve")
+	if headAt < 0 || serveAt < 0 || headAt > serveAt {
+		t.Errorf("leader script must start Ray before exec'ing vllm serve:\n%s", script)
+	}
+	// kubelet expands $(VAR) anywhere in command/args; only $(LWS_LEADER_ADDRESS) may
+	// appear in that form, so the wait loop uses shell variables and backticks instead.
+	if strings.Contains(script, "$(") {
+		t.Errorf("leader script contains a $(...) placeholder kubelet would expand:\n%s", script)
 	}
 
-	// The worker differs from the leader by exactly one flag: --headless.
-	if got := countArg(worker, "--headless"); got != 1 {
-		t.Fatalf("worker has %d --headless flags, want 1: %v", got, worker)
+	// The worker address stays literal: LWS injects LWS_LEADER_ADDRESS into env and the
+	// kubelet expands the placeholder when it starts the container.
+	if want := "ray start --address=$(LWS_LEADER_ADDRESS):6379 --block"; containerArgs(t, worker)[0] != want {
+		t.Errorf("worker script = %q, want %q", containerArgs(t, worker)[0], want)
 	}
-	workerWithoutHeadless := slices.DeleteFunc(slices.Clone(worker), func(a string) bool {
-		return a == "--headless"
-	})
-	if !sameArgs(leader, workerWithoutHeadless) {
-		t.Errorf("worker flags other than --headless differ from leader:\n leader = %v\n worker = %v", leader, worker)
+	if strings.Contains(strings.ToLower(containerArgs(t, worker)[0]), "vllm") {
+		t.Errorf("worker script must not start vLLM: %q", containerArgs(t, worker)[0])
+	}
+	for _, key := range []string{"readinessProbe", "startupProbe"} {
+		if _, ok := worker[key]; ok {
+			t.Errorf("worker container has %s, want none (it serves no HTTP)", key)
+		}
 	}
 }
 
-// Only vLLM implements the mp multi-node mode. Other engines keep their single-node
-// arguments until their multi-node protocols are wired up.
+// #72's mp multi-node flags must be gone from every rendered container: vLLM only
+// supports TP×PP across nodes through Ray.
+func TestMultiNodeDropsMpFlags(t *testing.T) {
+	svc := multiNodeVLLMService()
+	lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
+	forbidden := []string{"--nnodes", "--node-rank", "--master-addr", "--headless", "distributed-executor-backend=mp"}
+	for _, template := range []string{"leaderTemplate", "workerTemplate"} {
+		c := lwsContainers(t, lws, template)[0]
+		for _, text := range [][]string{containerCommand(t, c), containerArgs(t, c)} {
+			joined := strings.Join(text, " ")
+			for _, f := range forbidden {
+				if strings.Contains(joined, f) {
+					t.Errorf("%s still renders %q: %s", template, f, joined)
+				}
+			}
+		}
+	}
+}
+
+// User engine.extraArgs still land on the vllm serve command line, after the
+// operator's own flags.
+func TestMultiNodeExtraArgsAppendToServe(t *testing.T) {
+	svc := multiNodeVLLMService()
+	svc.Spec.Engine.ExtraArgs = []string{"--enable-prefix-caching", "--max-num-seqs=64"}
+	lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
+	script := containerArgs(t, lwsContainers(t, lws, "leaderTemplate")[0])[0]
+
+	if !strings.Contains(script, "exec vllm serve --model=/models ") ||
+		!strings.HasSuffix(script, "--distributed-executor-backend=ray --enable-prefix-caching --max-num-seqs=64") {
+		t.Errorf("leader script must exec vllm serve and append extraArgs after the ray backend flag:\n%s", script)
+	}
+	// extraArgs belong to the server, not to the Ray worker.
+	if got := containerArgs(t, lwsContainers(t, lws, "workerTemplate")[0])[0]; strings.Contains(got, "--max-num-seqs") {
+		t.Errorf("worker script must not carry engine extraArgs: %q", got)
+	}
+}
+
+// Only vLLM implements the Ray multi-node protocol. Other engines keep their
+// single-node arguments and are not wrapped in a shell.
 func TestMultiNodeOtherEnginesKeepSingleNodeArgs(t *testing.T) {
 	for _, engine := range []v1.EngineType{v1.EngineSGLang, v1.EngineTriton} {
 		t.Run(string(engine), func(t *testing.T) {
@@ -79,17 +144,12 @@ func TestMultiNodeOtherEnginesKeepSingleNodeArgs(t *testing.T) {
 
 			lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
 			for _, template := range []string{"leaderTemplate", "workerTemplate"} {
-				args := lwsArgList(t, lws, template)
-				for _, forbidden := range []string{
-					"--nnodes=$(LWS_GROUP_SIZE)",
-					"--node-rank=$(LWS_WORKER_INDEX)",
-					"--master-addr=$(LWS_LEADER_ADDRESS)",
-					"--distributed-executor-backend=mp",
-					"--headless",
-				} {
-					if slices.Contains(args, forbidden) {
-						t.Errorf("%s args %v must not contain %q", template, args, forbidden)
-					}
+				c := lwsContainers(t, lws, template)[0]
+				if cmd, ok := c["command"]; ok {
+					t.Errorf("%s command = %v, want none for %s", template, cmd, engine)
+				}
+				if args := containerArgs(t, c); len(args) == 0 {
+					t.Errorf("%s has no args, want single-node engine args", template)
 				}
 			}
 		})
@@ -97,20 +157,19 @@ func TestMultiNodeOtherEnginesKeepSingleNodeArgs(t *testing.T) {
 }
 
 // SingleNode and Disaggregated pods are independent replicas and never take the
-// multi-node flags.
+// multi-node flags or the Ray wrapper.
 func TestSingleNodeKeepsReplicaArgs(t *testing.T) {
 	svc := baseService()
-	dep := RenderDeployments(svc, ModelMountSpec{})[0]
-	args := dep.Spec.Template.Spec.Containers[0].Args
+	c := RenderDeployments(svc, ModelMountSpec{})[0].Spec.Template.Spec.Containers[0]
+	if c.Command != nil {
+		t.Errorf("SingleNode command = %v, want none", c.Command)
+	}
 	for _, forbidden := range []string{
-		"--nnodes=$(LWS_GROUP_SIZE)",
-		"--node-rank=$(LWS_WORKER_INDEX)",
-		"--master-addr=$(LWS_LEADER_ADDRESS)",
-		"--distributed-executor-backend=mp",
-		"--headless",
+		"--nnodes", "--node-rank", "--master-addr", "--headless",
+		"--distributed-executor-backend=mp", "--distributed-executor-backend=ray",
 	} {
-		if slices.Contains(args, forbidden) {
-			t.Errorf("SingleNode args %v must not contain %q", args, forbidden)
+		if slices.Contains(c.Args, forbidden) {
+			t.Errorf("SingleNode args %v must not contain %q", c.Args, forbidden)
 		}
 	}
 }
@@ -171,58 +230,27 @@ func TestEPPArgsHaveNoIndependentEndpointSelector(t *testing.T) {
 	}
 }
 
-// lwsArgList returns the engine container arguments of one LWS template.
-func lwsArgList(t *testing.T, lws *unstructured.Unstructured, template string) []string {
+// containerCommand decodes an unstructured container's command into a string slice.
+// An absent command decodes to nil.
+func containerCommand(t *testing.T, container map[string]any) []string {
 	t.Helper()
-	raw, found, err := unstructured.NestedFieldNoCopy(
-		lws.Object, "spec", "leaderWorkerTemplate", template, "spec", "containers")
-	if err != nil || !found {
-		t.Fatalf("%s containers not found: found=%v err=%v", template, found, err)
+	raw, ok := container["command"]
+	if !ok {
+		return nil
 	}
 	list, ok := raw.([]any)
-	if !ok || len(list) == 0 {
-		t.Fatalf("%s containers have unexpected shape: %T", template, raw)
-	}
-	container, ok := list[0].(map[string]any)
 	if !ok {
-		t.Fatalf("%s container has unexpected shape: %T", template, list[0])
+		t.Fatalf("container command has unexpected shape: %T", raw)
 	}
-	rawArgs, ok := container["args"].([]any)
-	if !ok {
-		t.Fatalf("%s container args have unexpected shape: %T", template, container["args"])
-	}
-	args := make([]string, 0, len(rawArgs))
-	for _, a := range rawArgs {
+	out := make([]string, 0, len(list))
+	for _, a := range list {
 		s, ok := a.(string)
 		if !ok {
-			t.Fatalf("%s arg has unexpected shape: %T", template, a)
+			t.Fatalf("command item has unexpected shape: %T", a)
 		}
-		args = append(args, s)
+		out = append(out, s)
 	}
-	return args
-}
-
-func countArg(args []string, want string) int {
-	n := 0
-	for _, a := range args {
-		if a == want {
-			n++
-		}
-	}
-	return n
-}
-
-// sameArgs compares argument multisets: order does not matter to argparse, but a
-// duplicated or dropped flag does.
-func sameArgs(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	sortedA := slices.Clone(a)
-	sortedB := slices.Clone(b)
-	slices.Sort(sortedA)
-	slices.Sort(sortedB)
-	return slices.Equal(sortedA, sortedB)
+	return out
 }
 
 // The LeaderWorkerSet object name must differ from the serving Service name.

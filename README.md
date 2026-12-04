@@ -339,12 +339,12 @@ spec:
 
 #### MultiNode 的并行语义（仅 vLLM）
 
-`MultiNode` 使用 vLLM 的 multiprocessing 多机模式（不使用 Ray），把一组 LeaderWorkerSet Pod 组成**同一个**分布式推理任务，而不是多个互不相识的副本：
+`MultiNode` 使用 vLLM 的 **Ray** 多机模式（vLLM 的多机 TP×PP 只支持 Ray；mp 多机路径仅覆盖跨节点 DP），把一组 LeaderWorkerSet Pod 组成**同一个**分布式推理任务，而不是多个互不相识的副本：
 
-- Leader：`--nnodes=$(LWS_GROUP_SIZE) --node-rank=$(LWS_WORKER_INDEX) --master-addr=$(LWS_LEADER_ADDRESS) --distributed-executor-backend=mp`
-- Worker：与 Leader 相同，额外加 `--headless`
+- Leader 容器以 `command: ["/bin/sh","-c"]` 启动，脚本依次执行：`ray start --head --port=6379` → 轮询 `ray status` 直到 Active 节点数达到 `LWS_GROUP_SIZE` → `exec vllm serve ... --distributed-executor-backend=ray`（用户 `engine.extraArgs` 追加在最后）
+- Worker 容器只执行 `ray start --address=$(LWS_LEADER_ADDRESS):6379 --block`，不启动 vLLM 进程、不带 HTTP 探针
 
-`LWS_GROUP_SIZE`、`LWS_WORKER_INDEX`、`LWS_LEADER_ADDRESS` 由 LeaderWorkerSet 的 Pod 变更 Webhook 注入到容器 env，再由 kubelet 在容器 args 中展开 `$(VAR)`。因此这些占位符在模板里保持字面量，不随单个 Pod 变化。
+`LWS_GROUP_SIZE`、`LWS_LEADER_ADDRESS` 由 LeaderWorkerSet 的 Pod 变更 Webhook 注入到容器 env，再由 kubelet 在容器 `command`/`args` 中展开 `$(VAR)`。因此 `$(LWS_LEADER_ADDRESS)` 在模板里保持字面量，不随单个 Pod 变化。脚本内部的 shell 变量写作 `${LWS_GROUP_SIZE}`，命令替换使用反引号，避免与 kubelet 的 `$(VAR)` 展开冲突。
 
 **伴生对象命名**：MultiNode 的 `LeaderWorkerSet` 名为 `<name>-lws`，用户侧的 serving `Service` 仍为 `<name>`（`http://<name>.<ns>:8000` 的契约不能改）。两者必须不同名：LeaderWorkerSet 会以自己的名字创建 headless Service 来发布 `<lws>-<idx>.<lws>.<ns>` 的 Pod DNS，`LWS_LEADER_ADDRESS` 通过它解析；若 LWS 与 serving Service 同名，headless Service 会因该名字已被其他控制器持有而被拒绝，组内 Pod 名无法解析，多机组网不可用。升级时控制器会删除旧版本遗留的、由本服务拥有的同名 LeaderWorkerSet（其他控制器拥有的同名对象不碰），避免旧组继续占用 GPU；`EPP`、`InferencePool` 等其他伴生对象名称不变。
 
@@ -352,13 +352,13 @@ spec:
 
 - `topology.tensorParallelSize` 是**单节点内**的 TP；
 - `topology.pipelineParallelSize` 是**跨节点**的 PP，决定组大小（`groupSize = max(pipelineParallelSize, 2)`）；
-- vLLM 的 world size 为 `tensorParallelSize × pipelineParallelSize`，它必须能被 `--nnodes`（即 `groupSize`）整除。要让每节点 GPU 全部参与，应满足 `tensorParallelSize × pipelineParallelSize = groupSize × resourcesPerWorker.gpus`。由于 `groupSize = max(pipelineParallelSize, 2)`，正确用法是让 `pipelineParallelSize` 等于节点数（≥ 2），此时 `tensorParallelSize` 就是单节点 GPU 数；否则 vLLM 会直接拒绝启动，或部分 GPU 闲置。
+- vLLM 的 world size 为 `tensorParallelSize × pipelineParallelSize`，它必须能被组大小 `groupSize` 整除。要让每节点 GPU 全部参与，应满足 `tensorParallelSize × pipelineParallelSize = groupSize × resourcesPerWorker.gpus`。由于 `groupSize = max(pipelineParallelSize, 2)`，正确用法是让 `pipelineParallelSize` 等于节点数（≥ 2），此时 `tensorParallelSize` 就是单节点 GPU 数；否则 vLLM 会直接拒绝启动，或部分 GPU 闲置。
 
 例如 2 个节点、每节点 8 卡：`tensorParallelSize: 8`、`pipelineParallelSize: 2`、`resourcesPerWorker.gpus: 8`。写成 `tensorParallelSize: 2, pipelineParallelSize: 1` 而每节点 8 卡是配置错误，组内会有 12 张卡不参与推理。
 
 仅 vLLM 实现该模式；SGLang 与 Triton 的 `MultiNode` 仍按单机参数渲染，等待各自的多机协议接入。
 
-**版本要求**：`--nnodes` / `--node-rank` / `--master-addr` 首次出现在 vLLM **v0.11.1**（`vllm/engine/arg_utils.py` 在 v0.9.2、v0.10.2、v0.11.0 中均无这些参数，v0.11.1 起才有），且要求 `--distributed-executor-backend=mp`。更早的镜像会拒绝这些参数，因此 `MultiNode` 的引擎镜像必须为 v0.11.1 或更新版本（`config/samples/` 的多机样例已使用 `vllm/vllm-openai:v0.11.1`）。
+**镜像要求**：`MultiNode` 使用 Ray，引擎镜像必须自带 `ray` 命令。官方 `vllm/vllm-openai` 镜像自带 Ray（v0.9.2 内为 Ray 2.47.1），因此不再有版本下限；`config/samples/` 的多机样例使用 `vllm/vllm-openai:v0.9.2`。组内节点通过 headless Service 的 Pod DNS（`LWS_LEADER_ADDRESS`）在 `6379` 端口互联。
 
 ### 5.2 ModelHub 与直接 PVC 挂载
 
@@ -400,8 +400,6 @@ EPP v1.5.0 的 vLLM 默认指标映射包含 `vllm:num_requests_waiting`、`vllm
 | --- | --- | --- |
 | < v0.9.2 | `vllm:gpu_cache_usage_perc` | `kv_cache_usage_perc` 缺失，持续 `extract failed` |
 | >= v0.9.2 | `vllm:gpu_cache_usage_perc` 与 `vllm:kv_cache_usage_perc` | 正常提取 |
-
-MultiNode 样例使用的 `vllm/vllm-openai:v0.11.1` 仍同时暴露 `vllm:gpu_cache_usage_perc` 与 `vllm:kv_cache_usage_perc`，因此升级该样例镜像不需要改动 EPP 指标映射。
 
 ### 5.6 计费段落
 
