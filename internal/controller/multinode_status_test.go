@@ -17,9 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -84,6 +87,10 @@ var _ = Describe("MultiNode replica status", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 
 		By("becoming Ready when every desired Pod is ready, billing Pods")
+		// envtest runs no LeaderWorkerSet controller, so the four group Pods are created here (#65).
+		for i := range 4 {
+			createTestPod(fmt.Sprintf("%s-%d", name, i), name, "serving", corev1.PodRunning)
+		}
 		setLeaderWorkerSetReadyGroups(name, ns, 2)
 		Eventually(func(g Gomega) {
 			cur := getInferenceService(name, ns)

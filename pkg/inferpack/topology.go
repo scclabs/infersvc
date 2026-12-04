@@ -70,6 +70,17 @@ const (
 	rdmaResourceKey = corev1.ResourceName("rdma/hca")
 )
 
+// IsBillingRole reports whether Pods with this serving role are billed by
+// metering. EPP Pods carry the InferenceService label but only route traffic
+// instead of holding model weights, so they are not billed (#65).
+func IsBillingRole(role string) bool {
+	switch role {
+	case roleServing, rolePrefill, roleDecode, roleCanary:
+		return true
+	}
+	return false
+}
+
 // ModelMountSpec describes the resolved storage location of model weights.
 type ModelMountSpec struct {
 	PVCName      string
