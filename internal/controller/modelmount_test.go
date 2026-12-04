@@ -18,9 +18,11 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -32,6 +34,19 @@ import (
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
+
+// noKindReader reports the ModelHub group as unserved, the way a RESTMapper
+// without the CRD does. The fake client always answers NotFound for an absent
+// unstructured object, so the "API not installed" branch needs this shim.
+type noKindReader struct{ client.Reader }
+
+func (r noKindReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	gvk := obj.GetObjectKind().GroupVersionKind()
+	if gvk.Group == modelDockAPIGroup {
+		return &meta.NoKindMatchError{GroupKind: gvk.GroupKind()}
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
 
 // modelhubScheme registers the modelhub kinds the reconciler reads as
 // unstructured objects, so the fake client can store them without the CRD.
@@ -81,16 +96,15 @@ func TestResolveModelMountBindsReadyCacheClaim(t *testing.T) {
 			},
 		}),
 	)
-	svc := modelService()
-	mount, ready, msg, err := r.resolveModelMount(context.Background(), svc)
+	res, err := r.resolveModelMount(context.Background(), modelService())
 	if err != nil {
 		t.Fatalf("resolveModelMount: %v", err)
 	}
-	if !ready {
-		t.Fatalf("ready = false (%s), want the ready cache bound", msg)
+	if !res.Ready {
+		t.Fatalf("ready = false (%s), want the ready cache bound", res.Message)
 	}
-	if mount.PVCName != "mcache-qwen2-rwx" || mount.SubPath != "sha256/abc" || mount.BoundCache != "qwen2-cache" {
-		t.Fatalf("mount = %+v", mount)
+	if res.Mount.PVCName != "mcache-qwen2-rwx" || res.Mount.SubPath != "sha256/abc" || res.Mount.BoundCache != "qwen2-cache" {
+		t.Fatalf("mount = %+v", res.Mount)
 	}
 }
 
@@ -102,12 +116,12 @@ func TestResolveModelMountFallsBackToSpecPVC(t *testing.T) {
 		"pvcName": "shared-rwx-models",
 	}
 	r := mountReconciler(t, modelArtifact(), cache)
-	mount, ready, msg, err := r.resolveModelMount(context.Background(), modelService())
+	res, err := r.resolveModelMount(context.Background(), modelService())
 	if err != nil {
 		t.Fatalf("resolveModelMount: %v", err)
 	}
-	if !ready || mount.PVCName != "shared-rwx-models" {
-		t.Fatalf("mount = %+v ready = %v (%s)", mount, ready, msg)
+	if !res.Ready || res.Mount.PVCName != "shared-rwx-models" {
+		t.Fatalf("mount = %+v ready = %v (%s)", res.Mount, res.Ready, res.Message)
 	}
 }
 
@@ -115,8 +129,76 @@ func TestResolveModelMountFallsBackToSpecPVC(t *testing.T) {
 func TestResolveModelMountWaitsForUnresolvedCache(t *testing.T) {
 	r := mountReconciler(t, modelArtifact(),
 		modelCacheObject("qwen2-cache", map[string]any{"phase": "WarmingUp"}))
-	if _, ready, _, err := r.resolveModelMount(context.Background(), modelService()); err != nil || ready {
-		t.Fatalf("ready = %v err = %v, want a pending cache", ready, err)
+	if res, err := r.resolveModelMount(context.Background(), modelService()); err != nil || res.Ready {
+		t.Fatalf("ready = %v err = %v, want a pending cache", res.Ready, err)
+	}
+}
+
+// Issue #77: when modelRef.name cannot be resolved and no pvcName is set, the
+// mount must not be reported ready — there is nothing to mount.
+func TestResolveModelMountFailsWithoutModelHubOrPVC(t *testing.T) {
+	r := mountReconciler(t)
+	r.APIReader = noKindReader{r.Client}
+	res, err := r.resolveModelMount(context.Background(), modelService())
+	if err != nil {
+		t.Fatalf("resolveModelMount: %v", err)
+	}
+	if res.Ready || res.Reason != modelSourceUnavailableReason {
+		t.Fatalf("ready = %v reason = %q, want false/%s", res.Ready, res.Reason, modelSourceUnavailableReason)
+	}
+	if !strings.Contains(res.Message, "pvcName") || !strings.Contains(res.Message, "not installed") {
+		t.Fatalf("message = %q, want the uninstalled API and the missing pvcName named", res.Message)
+	}
+}
+
+// Issue #77: an absent ModelArtifact with ModelHub installed is a different
+// failure from an absent CRD and must be reported as such.
+func TestResolveModelMountFailsWhenArtifactMissing(t *testing.T) {
+	r := mountReconciler(t)
+	res, err := r.resolveModelMount(context.Background(), modelService())
+	if err != nil {
+		t.Fatalf("resolveModelMount: %v", err)
+	}
+	if res.Ready || res.Reason != modelSourceUnavailableReason {
+		t.Fatalf("ready = %v reason = %q, want false/%s", res.Ready, res.Reason, modelSourceUnavailableReason)
+	}
+	if !strings.Contains(res.Message, "ModelArtifact") || !strings.Contains(res.Message, "does not exist") {
+		t.Fatalf("message = %q, want the absent ModelArtifact named", res.Message)
+	}
+	if !strings.Contains(res.Message, "pvcName") {
+		t.Fatalf("message = %q, want the missing pvcName named", res.Message)
+	}
+	if strings.Contains(res.Message, "not installed") {
+		t.Fatalf("message = %q must not blame an uninstalled CRD", res.Message)
+	}
+}
+
+// A configured pvcName keeps working whether ModelHub is absent or the
+// referenced artifact does not exist (#77 regression).
+func TestResolveModelMountKeepsConfiguredPVC(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		crdAbsent bool
+	}{
+		{name: "ModelHub absent", crdAbsent: true},
+		{name: "ModelArtifact missing", crdAbsent: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mountReconciler(t)
+			if tc.crdAbsent {
+				r.APIReader = noKindReader{r.Client}
+			}
+			svc := modelService()
+			svc.Spec.ModelRef.PVCName = "shared-models"
+			svc.Spec.ModelRef.SubPath = "qwen3"
+			res, err := r.resolveModelMount(context.Background(), svc)
+			if err != nil {
+				t.Fatalf("resolveModelMount: %v", err)
+			}
+			if !res.Ready || res.Mount.PVCName != "shared-models" || res.Mount.SubPath != "qwen3" {
+				t.Fatalf("res = %+v, want the configured PVC mounted", res)
+			}
+		})
 	}
 }
 

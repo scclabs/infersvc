@@ -61,7 +61,7 @@ func TestUpdateServiceStatusAccumulatesBillingTotals(t *testing.T) {
 	now := base.Add(70 * time.Hour)
 
 	t.Run("first reconcile records the dropped prefix", func(t *testing.T) {
-		r.updateServiceStatus(svc, true, nil, true, "", 0, 0, 0, now)
+		r.updateServiceStatus(svc, true, nil, true, "", "", 0, 0, 0, now)
 		if got := svc.Status.BillingTotals.DroppedSegments; got != 6 {
 			t.Fatalf("DroppedSegments = %d, want 6", got)
 		}
@@ -71,7 +71,7 @@ func TestUpdateServiceStatusAccumulatesBillingTotals(t *testing.T) {
 	})
 
 	t.Run("a repeat reconcile neither doubles nor clears the total", func(t *testing.T) {
-		r.updateServiceStatus(svc, true, nil, true, "", 0, 0, 0, now.Add(time.Minute))
+		r.updateServiceStatus(svc, true, nil, true, "", "", 0, 0, 0, now.Add(time.Minute))
 		if got := svc.Status.BillingTotals.DroppedSegments; got != 6 {
 			t.Fatalf("DroppedSegments = %d after second reconcile, want 6", got)
 		}
@@ -83,7 +83,7 @@ func TestUpdateServiceStatusAccumulatesBillingTotals(t *testing.T) {
 	t.Run("later drops accumulate on top of the stored total", func(t *testing.T) {
 		appended := makeSegments(70, 3)
 		svc.Status.Segments = append(svc.Status.Segments, appended...)
-		r.updateServiceStatus(svc, true, nil, true, "", 0, 0, 0, now.Add(2*time.Hour))
+		r.updateServiceStatus(svc, true, nil, true, "", "", 0, 0, 0, now.Add(2*time.Hour))
 		if got := svc.Status.BillingTotals.DroppedSegments; got != 9 {
 			t.Fatalf("DroppedSegments = %d, want 9", got)
 		}
