@@ -349,6 +349,15 @@ func renderSingleDeployment(
 	}
 }
 
+// LeaderWorkerSetName returns the MultiNode workload name for svc. It must differ
+// from the serving Service name: LeaderWorkerSet creates a headless Service named
+// after itself to publish <lws>-<idx>.<lws>.<ns> Pod DNS, and LWS_LEADER_ADDRESS
+// resolves through it, so the ClusterIP Service that owns the InferenceService
+// name would make the headless one collide (#73).
+func LeaderWorkerSetName(svcName string) string {
+	return svcName + "-lws"
+}
+
 // RenderLeaderWorkerSet builds a leaderworkerset.x-k8s.io/v1 object for MultiNode serving.
 func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) (*unstructured.Unstructured, error) {
 	replicas := int64(ComputeDesiredReplicas(svc))
@@ -380,7 +389,7 @@ func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) (*uns
 	return newNamespacedUnstructured(
 		"leaderworkerset.x-k8s.io/v1",
 		"LeaderWorkerSet",
-		svc.Name,
+		LeaderWorkerSetName(svc.Name),
 		svc.Namespace,
 		WorkloadLabels(svc, roleServing),
 		map[string]any{

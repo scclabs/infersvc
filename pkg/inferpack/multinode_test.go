@@ -224,3 +224,27 @@ func sameArgs(a, b []string) bool {
 	slices.Sort(sortedB)
 	return slices.Equal(sortedA, sortedB)
 }
+
+// The LeaderWorkerSet object name must differ from the serving Service name.
+// LeaderWorkerSet publishes <lws>-<idx>.<lws>.<ns> Pod DNS through a headless
+// Service named after itself, and LWS_LEADER_ADDRESS resolves to that name. The
+// serving ClusterIP Service already holds the InferenceService name, so an LWS
+// named the same is rejected with a controller-owner conflict (#73).
+func TestLeaderWorkerSetObjectNameDiffersFromServingService(t *testing.T) {
+	svc := multiNodeService()
+	lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
+	serving := RenderServingService(svc)
+
+	if want := svc.Name + "-lws"; lws.GetName() != want {
+		t.Errorf("LeaderWorkerSet name = %q, want %q", lws.GetName(), want)
+	}
+	if serving.Name != svc.Name {
+		t.Errorf("serving Service name = %q, want %q (user-facing DNS contract)", serving.Name, svc.Name)
+	}
+	if lws.GetName() == serving.Name {
+		t.Errorf("LeaderWorkerSet and serving Service share name %q; the LWS headless Service would collide", lws.GetName())
+	}
+	if got := lws.GetNamespace(); got != svc.Namespace {
+		t.Errorf("LeaderWorkerSet namespace = %q, want %q", got, svc.Namespace)
+	}
+}
