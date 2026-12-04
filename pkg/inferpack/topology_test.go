@@ -19,6 +19,7 @@ package inferpack
 import (
 	"maps"
 	"reflect"
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -188,8 +189,9 @@ func TestRenderLeaderWorkerSetCarriesFullPodSpec(t *testing.T) {
 	}
 }
 
-// The worker template must differ from the leader only by the HTTP probes.
-func TestRenderLeaderWorkerSetWorkerDiffersOnlyByProbes(t *testing.T) {
+// The worker template differs from the leader by the headless flag, the missing
+// serving label, and the missing HTTP probes; everything else must stay identical.
+func TestRenderLeaderWorkerSetWorkerIsHeadless(t *testing.T) {
 	lws := mustRenderLeaderWorkerSet(t, multiNodeService(), multiNodeMount())
 	leader := lwsContainers(t, lws, "leaderTemplate")[0]
 	worker := lwsContainers(t, lws, "workerTemplate")[0]
@@ -203,11 +205,29 @@ func TestRenderLeaderWorkerSetWorkerDiffersOnlyByProbes(t *testing.T) {
 		}
 	}
 
+	leaderArgs := containerArgs(t, leader)
+	workerArgs := containerArgs(t, worker)
+	if slices.Contains(leaderArgs, "--headless") {
+		t.Errorf("leader args %v must not contain --headless", leaderArgs)
+	}
+	if got := countArg(workerArgs, "--headless"); got != 1 {
+		t.Errorf("worker args have %d --headless flags, want 1: %v", got, workerArgs)
+	}
+	if !sameArgs(leaderArgs, slices.DeleteFunc(slices.Clone(workerArgs), func(a string) bool {
+		return a == "--headless"
+	})) {
+		t.Errorf("worker args %v differ from leader args %v by more than --headless", workerArgs, leaderArgs)
+	}
+
+	// Compare every other container field.
 	wantWorker := maps.Clone(leader)
 	delete(wantWorker, "readinessProbe")
 	delete(wantWorker, "startupProbe")
-	if !reflect.DeepEqual(wantWorker, worker) {
-		t.Errorf("worker container = %#v, want leader minus probes", worker)
+	delete(wantWorker, "args")
+	gotWorker := maps.Clone(worker)
+	delete(gotWorker, "args")
+	if !reflect.DeepEqual(wantWorker, gotWorker) {
+		t.Errorf("worker container = %#v, want leader minus probes and args", worker)
 	}
 
 	leaderSpec := lwsPodSpec(t, lws, "leaderTemplate")
@@ -223,6 +243,24 @@ func TestRenderLeaderWorkerSetWorkerDiffersOnlyByProbes(t *testing.T) {
 	if len(workerSpec) != len(leaderSpec) {
 		t.Errorf("worker spec has %d keys, leader has %d", len(workerSpec), len(leaderSpec))
 	}
+}
+
+// containerArgs decodes an unstructured container's args into a string slice.
+func containerArgs(t *testing.T, container map[string]any) []string {
+	t.Helper()
+	raw, ok := container["args"].([]any)
+	if !ok {
+		t.Fatalf("container args have unexpected shape: %T", container["args"])
+	}
+	out := make([]string, 0, len(raw))
+	for _, a := range raw {
+		s, ok := a.(string)
+		if !ok {
+			t.Fatalf("arg has unexpected shape: %T", a)
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // A service without a model PVC must not render a model volume, and still keeps /dev/shm.

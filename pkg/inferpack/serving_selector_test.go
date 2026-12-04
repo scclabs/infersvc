@@ -63,8 +63,12 @@ func renderedPodTemplates(t *testing.T, svc *v1.InferenceService) []podTemplate 
 		labels: RenderEPPDeployment(svc).Spec.Template.Labels,
 	})
 	if EffectiveTopology(svc.Spec.Topology) == v1.TopologyMultiNode {
-		for name, labels := range lwsTemplateLabels(t, mustRenderLeaderWorkerSet(t, svc, mount)) {
-			out = append(out, podTemplate{name: "lws/" + name, labels: labels, servesUser: true})
+		for name, l := range lwsTemplateLabels(t, mustRenderLeaderWorkerSet(t, svc, mount)) {
+			out = append(out, podTemplate{
+				name:       "lws/" + name,
+				labels:     l,
+				servesUser: l[v1.LabelServing] == v1.LabelServingValue,
+			})
 		}
 	}
 	return out

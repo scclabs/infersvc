@@ -337,6 +337,27 @@ spec:
 
 引擎容器端口默认为 `8000`（`DefaultServingPort`），并自动注入 Readiness 与 Startup 探针。
 
+#### MultiNode 的并行语义（仅 vLLM）
+
+`MultiNode` 使用 vLLM 的 multiprocessing 多机模式（不使用 Ray），把一组 LeaderWorkerSet Pod 组成**同一个**分布式推理任务，而不是多个互不相识的副本：
+
+- Leader：`--nnodes=$(LWS_GROUP_SIZE) --node-rank=$(LWS_WORKER_INDEX) --master-addr=$(LWS_LEADER_ADDRESS) --distributed-executor-backend=mp`
+- Worker：与 Leader 相同，额外加 `--headless`
+
+`LWS_GROUP_SIZE`、`LWS_WORKER_INDEX`、`LWS_LEADER_ADDRESS` 由 LeaderWorkerSet 的 Pod 变更 Webhook 注入到容器 env，再由 kubelet 在容器 args 中展开 `$(VAR)`。因此这些占位符在模板里保持字面量，不随单个 Pod 变化。
+
+并行度语义：
+
+- `topology.tensorParallelSize` 是**单节点内**的 TP；
+- `topology.pipelineParallelSize` 是**跨节点**的 PP，决定组大小（`groupSize = max(pipelineParallelSize, 2)`）；
+- vLLM 的 world size 为 `tensorParallelSize × pipelineParallelSize`，它必须能被 `--nnodes`（即 `groupSize`）整除。要让每节点 GPU 全部参与，应满足 `tensorParallelSize × pipelineParallelSize = groupSize × resourcesPerWorker.gpus`。由于 `groupSize = max(pipelineParallelSize, 2)`，正确用法是让 `pipelineParallelSize` 等于节点数（≥ 2），此时 `tensorParallelSize` 就是单节点 GPU 数；否则 vLLM 会直接拒绝启动，或部分 GPU 闲置。
+
+例如 2 个节点、每节点 8 卡：`tensorParallelSize: 8`、`pipelineParallelSize: 2`、`resourcesPerWorker.gpus: 8`。写成 `tensorParallelSize: 2, pipelineParallelSize: 1` 而每节点 8 卡是配置错误，组内会有 12 张卡不参与推理。
+
+仅 vLLM 实现该模式；SGLang 与 Triton 的 `MultiNode` 仍按单机参数渲染，等待各自的多机协议接入。
+
+**版本要求**：`--nnodes` / `--node-rank` / `--master-addr` 首次出现在 vLLM **v0.11.1**（`vllm/engine/arg_utils.py` 在 v0.9.2、v0.10.2、v0.11.0 中均无这些参数，v0.11.1 起才有），且要求 `--distributed-executor-backend=mp`。更早的镜像会拒绝这些参数，因此 `MultiNode` 的引擎镜像必须为 v0.11.1 或更新版本（`config/samples/` 的多机样例已使用 `vllm/vllm-openai:v0.11.1`）。
+
 ### 5.2 ModelHub 与直接 PVC 挂载
 
 - 配置 `modelRef.name` 时，控制器读取 `ModelArtifact` 与对应就绪的 `ModelCache`（`status.mountSpec`），将只读 CAS 卷与 `subPath` 挂载到引擎容器（默认 `/models`）。若缓存尚未就绪，`status.phase` 置为 `WarmingCache`。
@@ -377,6 +398,8 @@ EPP v1.5.0 的 vLLM 默认指标映射包含 `vllm:num_requests_waiting`、`vllm
 | --- | --- | --- |
 | < v0.9.2 | `vllm:gpu_cache_usage_perc` | `kv_cache_usage_perc` 缺失，持续 `extract failed` |
 | >= v0.9.2 | `vllm:gpu_cache_usage_perc` 与 `vllm:kv_cache_usage_perc` | 正常提取 |
+
+MultiNode 样例使用的 `vllm/vllm-openai:v0.11.1` 仍同时暴露 `vllm:gpu_cache_usage_perc` 与 `vllm:kv_cache_usage_perc`，因此升级该样例镜像不需要改动 EPP 指标映射。
 
 ### 5.6 计费段落
 
