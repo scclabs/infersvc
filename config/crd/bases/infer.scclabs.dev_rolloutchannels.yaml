@@ -97,6 +97,7 @@ spec:
                   drainTimeoutSeconds:
                     default: 30
                     format: int32
+                    minimum: 0
                     type: integer
                   flushEPPAndEngineKVCache:
                     default: true

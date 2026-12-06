@@ -86,11 +86,13 @@ spec:
     name: qwen3-32b-shared-base
 ```
 
-`LoRABinding` 控制器负责校验目标基座与 Rank、更新基座的 LoRA ConfigMap（删除时自动重算并清理）并维护 `status.phase`（`Pending` / `WarmingCache` / `Loading` / `Active` / `Unloading` / `Failed`）、`loadedReplicas`、`registeredInEPP`。
+`LoRABinding` 控制器负责校验目标基座、Rank、Base Digest 与 `exposedModelName` 唯一性，仅将校验通过且非删除中的绑定写入基座 `adapters.json` ConfigMap（删除或失效时自动重算并清理），并维护 `status.phase`（`Pending` / `WarmingCache` / `Loading` / `Active` / `Unloading` / `Failed`）、`loadedReplicas`、`registeredInEPP`。
 
-启用 `--enable-webhooks` 时，`LoRABindingValidator` 在 `CREATE`/`UPDATE` 时校验：
-1. `adapterArtifactRef.spec.loraSpec.rank <= targetBaseServiceRef.spec.multiLoRA.maxLoRARank`；
-2. 若两侧均非空，校验 `adapterArtifactRef.spec.baseModelRef.ociDigest` 与目标基座 `status.activeModelDigest` 一致。
+控制器与（当启用 `--enable-webhooks` 时的）`LoRABindingValidator` 均会执行以下校验：
+1. 跨命名空间引用（`targetBaseServiceRef` 或 `adapterArtifactRef`）需由目标对象注解或 `ReferenceGrant` 显式授权；
+2. `adapterArtifactRef.spec.loraSpec.rank <= targetBaseServiceRef.spec.multiLoRA.maxLoRARank`；
+3. 若两侧均非空，`adapterArtifactRef.spec.baseModelRef.ociDigest` 与目标基座 `status.activeModelDigest` 一致；
+4. 同一基座上 `exposedModelName` 不得与已有 `Active` 绑定冲突（由控制器调谐校验）。
 
 ## RolloutChannel
 
@@ -183,6 +185,16 @@ spec:
         maxConcurrentStreams: 2
         maxOutputTokensPerRequest: 4096
 ```
+
+## 跨命名空间策略
+
+默认情况下，跨命名空间引用（`InferenceService.spec.modelRef`、`LoRABinding.spec.{targetBaseServiceRef,adapterArtifactRef}`、`RolloutChannel.spec.{rolloutServiceRef,trainTaskRef}`、`ModelRoute.spec.{backends,fallbackServiceRef}`、`TokenRateLimitPolicy.spec.targetGatewayRef`）采用**默认拒绝（fail-closed）**策略，需通过以下任一方式在**目标侧**显式授权：
+
+1. 在目标 `InferenceService`、`ModelArtifact` 或 `Gateway` 上配置注解：
+   - `infer.scclabs.dev/allow-cross-namespace: "true"`（允许所有命名空间引用）；或
+   - `infer.scclabs.dev/allowed-namespaces: "forge-acme,infer-shared"`（逗号分隔的允许源命名空间列表，支持 `"*"`）。
+2. 在目标命名空间创建 Gateway API `ReferenceGrant`（`gateway.networking.k8s.io/v1beta1` 或 `v1`），显式放行来源命名空间与 Kind（跨命名空间 `trainTaskRef` 目标 `to` 为 `group: trainjob.scclabs.dev, kind: TrainTask`）。
+3. 对于共享 Gateway（`TokenRateLimitPolicy.spec.targetGatewayRef`），若目标 `Gateway` 的 `spec.listeners[].allowedRoutes.namespaces` 为 `All` 或标签 `Selector` 匹配策略所属命名空间，同样视为已授权。
 
 ## 伴生资源代管
 

@@ -40,6 +40,7 @@ type RolloutTransportSpec struct {
 	// +optional
 	Protocol string `json:"protocol,omitempty"`
 	// +kubebuilder:default=30
+	// +kubebuilder:validation:Minimum=0
 	// +optional
 	DrainTimeoutSeconds int32 `json:"drainTimeoutSeconds,omitempty"`
 	// +optional

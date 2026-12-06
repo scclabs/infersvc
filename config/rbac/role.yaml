@@ -21,7 +21,7 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - persistentvolumeclaims
+  - namespaces
   - pods
   verbs:
   - get
@@ -54,6 +54,15 @@ rules:
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
+  - gateways
+  - referencegrants
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
   - httproutes
   verbs:
   - create
@@ -67,28 +76,11 @@ rules:
   - infer.scclabs.dev
   resources:
   - inferenceservices
-  - lorabindings
-  - modelroutes
   - rolloutchannels
-  - tokenratelimitpolicies
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - infer.scclabs.dev
-  resources:
-  - inferenceservices/finalizers
-  - lorabindings/finalizers
-  - modelroutes/finalizers
-  - rolloutchannels/finalizers
-  - tokenratelimitpolicies/finalizers
-  verbs:
-  - update
 - apiGroups:
   - infer.scclabs.dev
   resources:
@@ -101,6 +93,20 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - infer.scclabs.dev
+  resources:
+  - lorabindings
+  - modelroutes
+  - tokenratelimitpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - inference.networking.k8s.io
   resources:

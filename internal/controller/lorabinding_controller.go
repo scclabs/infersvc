@@ -21,9 +21,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,8 +34,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -52,13 +54,31 @@ const (
 	// InferenceService watch normally re-enqueues it as soon as the base
 	// changes; the requeue is the safety net for a missed or deleted event.
 	loRABindingConditionalRequeue = 30 * time.Second
+
+	incompatibleAdapterReason = "IncompatibleAdapter"
 )
 
 // LoRABindingReconciler validates adapter compatibility and registers active LoRAs for SharedMultiLoRA pools.
 type LoRABindingReconciler struct {
 	client.Client
-	APIReader client.Reader
-	Scheme    *runtime.Scheme
+	APIReader               client.Reader
+	Scheme                  *runtime.Scheme
+	MaxConcurrentReconciles int
+
+	// targetCache remembers the last target base per LoRABinding key so deletes
+	// resync only that base in O(1) instead of scanning all bases.
+	targetCache sync.Map
+
+	// baseLocks serializes validation, <base>-lora-bindings writes, and status
+	// updates per target base InferenceService across concurrent worker goroutines.
+	baseLocks sync.Map
+}
+
+func (r *LoRABindingReconciler) lockBase(key types.NamespacedName) func() {
+	v, _ := r.baseLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -69,60 +89,83 @@ func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
 		}
-		// A deleted binding can no longer be read, so its target base is unknown.
 		log.V(1).Info("Resyncing base LoRA ConfigMaps after LoRABinding removal", "name", req.Name)
-		return ctrl.Result{}, r.resyncAllBases(ctx)
-	}
-	if !binding.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.resyncAllBases(ctx)
+		return ctrl.Result{}, r.resyncRemovedBinding(ctx, req.NamespacedName)
 	}
 
-	binding.Status.ObservedGeneration = binding.Generation
-	targetNS := binding.Spec.TargetBaseServiceRef.Namespace
-	if targetNS == "" {
-		targetNS = binding.Namespace
+	targetNS := defaultNamespace(binding.Spec.TargetBaseServiceRef.Namespace, binding.Namespace)
+	targetKey := types.NamespacedName{Namespace: targetNS, Name: binding.Spec.TargetBaseServiceRef.Name}
+	r.targetCache.Store(req.NamespacedName, targetKey)
+
+	if !binding.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.resyncRemovedBinding(ctx, req.NamespacedName)
 	}
+
+	unlock := r.lockBase(targetKey)
+	defer unlock()
+
+	origStatus := binding.Status.DeepCopy()
+	binding.Status.ObservedGeneration = binding.Generation
 
 	var baseSvc v1.InferenceService
-	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: binding.Spec.TargetBaseServiceRef.Name}, &baseSvc); err != nil {
-		binding.Status.Phase = v1.LoRAPhaseFailed
-		binding.Status.Message = fmt.Sprintf("Target InferenceService %s/%s not found", targetNS, binding.Spec.TargetBaseServiceRef.Name)
-		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
-			Type: condReady, Status: metav1.ConditionFalse, Reason: "TargetNotFound",
-			Message: binding.Status.Message, ObservedGeneration: binding.Generation,
-		})
-		// A missing base is recoverable: the InferenceService watch enqueues
-		// this binding when it appears, and the requeue covers a missed event.
+	if err := r.Get(ctx, targetKey, &baseSvc); err != nil {
+		if targetNS != binding.Namespace {
+			allowed, authErr := checkReferenceGrants(ctx, r.reader(), binding.Namespace, v1.GroupVersion.Group,
+				"LoRABinding", v1.GroupVersion.Group, "InferenceService", targetNS, binding.Spec.TargetBaseServiceRef.Name)
+			if authErr != nil {
+				return ctrl.Result{}, authErr
+			}
+			if !allowed {
+				return ctrl.Result{}, r.failBinding(ctx, &binding, origStatus, nil, crossNamespaceDeniedReason,
+					fmt.Sprintf("Cross-namespace TargetBaseServiceRef %s/%s is not authorized by target policy",
+						targetNS, binding.Spec.TargetBaseServiceRef.Name))
+			}
+		}
+		msg := fmt.Sprintf("Target InferenceService %s/%s not found", targetNS, binding.Spec.TargetBaseServiceRef.Name)
+		if err := r.failBinding(ctx, &binding, origStatus, nil, "TargetNotFound", msg); err != nil {
+			return ctrl.Result{}, err
+		}
 		var res ctrl.Result
 		if apierrors.IsNotFound(err) {
 			res.RequeueAfter = loRABindingConditionalRequeue
 		}
-		return res, r.Status().Update(ctx, &binding)
+		return res, nil
+	}
+
+	if targetNS != binding.Namespace {
+		allowed, err := authorizeCrossNamespace(ctx, r.reader(), binding.Namespace, v1.GroupVersion.Group,
+			"LoRABinding", &baseSvc, v1.GroupVersion.Group, "InferenceService", targetNS, baseSvc.Name)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !allowed {
+			msg := fmt.Sprintf("Cross-namespace TargetBaseServiceRef %s/%s is not authorized by target policy",
+				targetNS, baseSvc.Name)
+			return ctrl.Result{}, r.failBinding(ctx, &binding, origStatus, &baseSvc, crossNamespaceDeniedReason, msg)
+		}
 	}
 
 	if baseSvc.Spec.PoolMode != v1.PoolModeSharedMultiLoRA || baseSvc.Spec.MultiLoRA == nil || !baseSvc.Spec.MultiLoRA.Enabled {
-		binding.Status.Phase = v1.LoRAPhaseFailed
-		binding.Status.Message = "Target InferenceService does not have SharedMultiLoRA enabled"
-		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
-			Type: condReady, Status: metav1.ConditionFalse, Reason: "MultiLoRADisabled",
-			Message: binding.Status.Message, ObservedGeneration: binding.Generation,
-		})
-		// Enabling multiLoRA later is recoverable: the watch reacts to the base
-		// update immediately, and the requeue retries if that event is missed.
-		return ctrl.Result{RequeueAfter: loRABindingConditionalRequeue}, r.Status().Update(ctx, &binding)
+		if err := r.failBinding(ctx, &binding, origStatus, nil, "MultiLoRADisabled",
+			"Target InferenceService does not have SharedMultiLoRA enabled"); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: loRABindingConditionalRequeue}, nil
 	}
 
-	if err := r.validateArtifactRankAndBase(ctx, &binding, &baseSvc); err != nil {
-		binding.Status.Phase = v1.LoRAPhaseFailed
-		binding.Status.Message = err.Error()
-		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
-			Type: condReady, Status: metav1.ConditionFalse, Reason: "IncompatibleAdapter",
-			Message: binding.Status.Message, ObservedGeneration: binding.Generation,
-		})
-		return ctrl.Result{}, r.Status().Update(ctx, &binding)
+	if reason, err := r.validateArtifactCompatibility(ctx, &binding, &baseSvc); err != nil {
+		return ctrl.Result{}, r.failBinding(ctx, &binding, origStatus, &baseSvc, reason, err.Error())
 	}
 
-	if err := r.syncLoRAConfigMap(ctx, &baseSvc); err != nil {
+	if dup, err := r.hasDuplicateExposedModelName(ctx, &binding, &baseSvc); err != nil {
+		return ctrl.Result{}, err
+	} else if dup {
+		return ctrl.Result{}, r.failBinding(ctx, &binding, origStatus, &baseSvc, "DuplicateExposedModelName",
+			fmt.Sprintf("ExposedModelName %q is already claimed on base %s/%s",
+				binding.Spec.ExposedModelName, baseSvc.Namespace, baseSvc.Name))
+	}
+
+	if err := r.syncLoRAConfigMap(ctx, &baseSvc, &binding); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -134,27 +177,137 @@ func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		Type: condReady, Status: metav1.ConditionTrue, Reason: "Active",
 		Message: "LoRA adapter registered with base pool", ObservedGeneration: binding.Generation,
 	})
-	if err := r.Status().Update(ctx, &binding); err != nil {
-		return ctrl.Result{}, err
+	if !equality.Semantic.DeepEqual(origStatus, &binding.Status) {
+		if err := r.Status().Update(ctx, &binding); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	log.V(1).Info("Reconciled LoRABinding", "name", binding.Name, "model", binding.Spec.ExposedModelName)
 	return ctrl.Result{}, nil
 }
 
-func (r *LoRABindingReconciler) validateArtifactRankAndBase(
+func (r *LoRABindingReconciler) failBinding(
+	ctx context.Context,
+	binding *v1.LoRABinding,
+	origStatus *v1.LoRABindingStatus,
+	baseSvc *v1.InferenceService,
+	reason, msg string,
+) error {
+	binding.Status.Phase = v1.LoRAPhaseFailed
+	binding.Status.Message = msg
+	binding.Status.LoadedReplicas = 0
+	binding.Status.RegisteredInEPP = false
+	meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
+		Type: condReady, Status: metav1.ConditionFalse, Reason: reason,
+		Message: msg, ObservedGeneration: binding.Generation,
+	})
+	if !equality.Semantic.DeepEqual(origStatus, &binding.Status) {
+		if err := r.Status().Update(ctx, binding); err != nil {
+			return err
+		}
+	}
+	if origStatus != nil && origStatus.Phase == v1.LoRAPhaseActive &&
+		baseSvc != nil && baseSvc.Spec.PoolMode == v1.PoolModeSharedMultiLoRA &&
+		baseSvc.Spec.MultiLoRA != nil && baseSvc.Spec.MultiLoRA.Enabled {
+		return r.syncLoRAConfigMap(ctx, baseSvc, nil)
+	}
+	return nil
+}
+
+func (r *LoRABindingReconciler) reader() client.Reader {
+	return directReader(r.APIReader, r.Client)
+}
+
+func (r *LoRABindingReconciler) validateArtifactCompatibility(
 	ctx context.Context,
 	binding *v1.LoRABinding,
 	baseSvc *v1.InferenceService,
-) error {
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
+) (string, error) {
+	reader := r.reader()
+	artNS := defaultNamespace(binding.Spec.AdapterArtifactRef.Namespace, binding.Namespace)
 	art, err := lookupAdapterArtifact(ctx, reader, binding)
-	if err != nil || art == nil {
-		return err
+	if err != nil {
+		return incompatibleAdapterReason, err
 	}
-	return checkAdapterRank(art, baseSvc)
+	if artNS != binding.Namespace {
+		allowed, authErr := authorizeCrossNamespace(ctx, reader, binding.Namespace, v1.GroupVersion.Group,
+			"LoRABinding", art, modelDockAPIGroup, "ModelArtifact", artNS, binding.Spec.AdapterArtifactRef.Name)
+		if authErr != nil {
+			return crossNamespaceDeniedReason, authErr
+		}
+		if !allowed {
+			return crossNamespaceDeniedReason, fmt.Errorf(
+				"cross-namespace AdapterArtifactRef %s/%s is not authorized by target policy",
+				artNS, binding.Spec.AdapterArtifactRef.Name)
+		}
+	}
+	if art == nil {
+		return "", nil
+	}
+	if err := checkAdapterRank(art, baseSvc); err != nil {
+		return incompatibleAdapterReason, err
+	}
+	if err := checkAdapterBaseDigest(art, baseSvc); err != nil {
+		return incompatibleAdapterReason, err
+	}
+	return "", nil
+}
+
+// listBindingsForBase fetches all LoRABindings indexed under baseSvc and refreshes
+// each candidate from APIReader (when configured) so concurrent base-serialized
+// reconciles immediately observe newly committed sibling phases without informer lag.
+func (r *LoRABindingReconciler) listBindingsForBase(
+	ctx context.Context,
+	baseSvc *v1.InferenceService,
+) ([]v1.LoRABinding, error) {
+	list := &v1.LoRABindingList{}
+	key := baseSvc.Namespace + "/" + baseSvc.Name
+	if err := r.List(ctx, list, client.MatchingFields{loRABindingBaseIndex: key}); err != nil {
+		return nil, err
+	}
+	if r.APIReader != nil {
+		for i := range list.Items {
+			var fresh v1.LoRABinding
+			err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(&list.Items[i]), &fresh)
+			if apierrors.IsNotFound(err) {
+				now := metav1.Now()
+				list.Items[i].DeletionTimestamp = &now
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			list.Items[i] = fresh
+		}
+	}
+	return list.Items, nil
+}
+
+func (r *LoRABindingReconciler) hasDuplicateExposedModelName(
+	ctx context.Context,
+	binding *v1.LoRABinding,
+	baseSvc *v1.InferenceService,
+) (bool, error) {
+	items, err := r.listBindingsForBase(ctx, baseSvc)
+	if err != nil {
+		return false, err
+	}
+	for i := range items {
+		other := &items[i]
+		if !other.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if other.Namespace == binding.Namespace && other.Name == binding.Name {
+			continue
+		}
+		if other.Spec.ExposedModelName != binding.Spec.ExposedModelName {
+			continue
+		}
+		if other.Status.Phase == v1.LoRAPhaseActive {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // lookupAdapterArtifact returns the ModelArtifact named by the binding's
@@ -162,10 +315,7 @@ func (r *LoRABindingReconciler) validateArtifactRankAndBase(
 // the artifact does not exist; callers treat that as nothing to validate.
 // The reconciler and the admission webhook share this so they agree on it.
 func lookupAdapterArtifact(ctx context.Context, reader client.Reader, binding *v1.LoRABinding) (*unstructured.Unstructured, error) {
-	artNS := binding.Spec.AdapterArtifactRef.Namespace
-	if artNS == "" {
-		artNS = binding.Namespace
-	}
+	artNS := defaultNamespace(binding.Spec.AdapterArtifactRef.Namespace, binding.Namespace)
 	art := &unstructured.Unstructured{}
 	art.SetGroupVersionKind(schema.GroupVersionKind{
 		Group: modelDockAPIGroup, Version: modelDockAPIVersion, Kind: "ModelArtifact",
@@ -192,10 +342,30 @@ func checkAdapterRank(art *unstructured.Unstructured, baseSvc *v1.InferenceServi
 	return nil
 }
 
-// resyncAllBases re-renders adapters.json for every SharedMultiLoRA base. It is
-// used when a binding is gone, because the removed object no longer records
-// which base it targeted. The apply is idempotent, and the InferenceService
-// list is served from the informer cache, so recomputing all bases is cheap.
+func (r *LoRABindingReconciler) resyncRemovedBinding(ctx context.Context, bindingKey types.NamespacedName) error {
+	if val, ok := r.targetCache.LoadAndDelete(bindingKey); ok {
+		targetKey := val.(types.NamespacedName)
+		unlock := r.lockBase(targetKey)
+		defer unlock()
+		var baseSvc v1.InferenceService
+		err := r.Get(ctx, targetKey, &baseSvc)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if baseSvc.Spec.PoolMode == v1.PoolModeSharedMultiLoRA &&
+			baseSvc.Spec.MultiLoRA != nil && baseSvc.Spec.MultiLoRA.Enabled {
+			return r.syncLoRAConfigMap(ctx, &baseSvc, nil)
+		}
+		return nil
+	}
+	return r.resyncAllBases(ctx)
+}
+
+// resyncAllBases re-renders adapters.json for every SharedMultiLoRA base when
+// a removed binding's target was not cached (e.g. after a manager restart).
 func (r *LoRABindingReconciler) resyncAllBases(ctx context.Context) error {
 	list := &v1.InferenceServiceList{}
 	if err := r.List(ctx, list); err != nil {
@@ -206,33 +376,48 @@ func (r *LoRABindingReconciler) resyncAllBases(ctx context.Context) error {
 		if base.Spec.PoolMode != v1.PoolModeSharedMultiLoRA || base.Spec.MultiLoRA == nil || !base.Spec.MultiLoRA.Enabled {
 			continue
 		}
-		if err := r.syncLoRAConfigMap(ctx, base); err != nil {
+		if err := r.resyncLockedBase(ctx, base); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *LoRABindingReconciler) syncLoRAConfigMap(ctx context.Context, baseSvc *v1.InferenceService) error {
-	list := &v1.LoRABindingList{}
-	if err := r.List(ctx, list); err != nil {
+func (r *LoRABindingReconciler) resyncLockedBase(ctx context.Context, base *v1.InferenceService) error {
+	unlock := r.lockBase(types.NamespacedName{Namespace: base.Namespace, Name: base.Name})
+	defer unlock()
+	return r.syncLoRAConfigMap(ctx, base, nil)
+}
+
+// syncLoRAConfigMap projects active, validated LoRABindings targeting baseSvc
+// into <base>-lora-bindings ConfigMap using the O(k) field index.
+func (r *LoRABindingReconciler) syncLoRAConfigMap(
+	ctx context.Context,
+	baseSvc *v1.InferenceService,
+	activeBinding *v1.LoRABinding,
+) error {
+	items, err := r.listBindingsForBase(ctx, baseSvc)
+	if err != nil {
 		return err
 	}
-	var models []string
-	for i := range list.Items {
-		b := &list.Items[i]
+	models := make([]string, 0, len(items)+1)
+	for i := range items {
+		b := &items[i]
 		if !b.DeletionTimestamp.IsZero() {
 			continue
 		}
-		ns := b.Spec.TargetBaseServiceRef.Namespace
-		if ns == "" {
-			ns = b.Namespace
+		isCurrent := activeBinding != nil && b.Namespace == activeBinding.Namespace && b.Name == activeBinding.Name
+		if !isCurrent && b.Status.Phase != v1.LoRAPhaseActive {
+			continue
 		}
-		if ns == baseSvc.Namespace && b.Spec.TargetBaseServiceRef.Name == baseSvc.Name {
-			models = append(models, b.Spec.ExposedModelName)
-		}
+		models = append(models, b.Spec.ExposedModelName)
+	}
+	if activeBinding != nil && activeBinding.DeletionTimestamp.IsZero() &&
+		!slices.Contains(models, activeBinding.Spec.ExposedModelName) {
+		models = append(models, activeBinding.Spec.ExposedModelName)
 	}
 	slices.Sort(models)
+	models = slices.Compact(models)
 	raw, _ := json.Marshal(models)
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -245,10 +430,7 @@ func (r *LoRABindingReconciler) syncLoRAConfigMap(ctx context.Context, baseSvc *
 		},
 		Data: map[string]string{"adapters.json": string(raw)},
 	}
-	if err := controllerutil.SetControllerReference(baseSvc, cm, r.Scheme); err != nil {
-		return err
-	}
-	return serverSideApply(ctx, r.Client, cm)
+	return applyConfigMapIfChangedWithReader(ctx, r.Client, r.reader(), r.Scheme, baseSvc, cm)
 }
 
 // indexLoRABindingBase is the field-index extractor for loRABindingBaseIndex.
@@ -257,10 +439,7 @@ func indexLoRABindingBase(obj client.Object) []string {
 	if !ok {
 		return nil
 	}
-	ns := binding.Spec.TargetBaseServiceRef.Namespace
-	if ns == "" {
-		ns = binding.Namespace
-	}
+	ns := defaultNamespace(binding.Spec.TargetBaseServiceRef.Namespace, binding.Namespace)
 	return []string{ns + "/" + binding.Spec.TargetBaseServiceRef.Name}
 }
 
@@ -284,15 +463,49 @@ func (r *LoRABindingReconciler) bindingsForBase(ctx context.Context, obj client.
 	return requests
 }
 
+// failedSiblingsForBinding re-enqueues Failed siblings on the same base when an
+// active/spec-changed sibling leaves, allowing DuplicateExposedModelName bindings
+// to recover automatically once the blocker is deleted or renamed.
+func (r *LoRABindingReconciler) failedSiblingsForBinding(ctx context.Context, obj client.Object) []reconcile.Request {
+	b, ok := obj.(*v1.LoRABinding)
+	if !ok {
+		return nil
+	}
+	ns := defaultNamespace(b.Spec.TargetBaseServiceRef.Namespace, b.Namespace)
+	key := ns + "/" + b.Spec.TargetBaseServiceRef.Name
+	list := &v1.LoRABindingList{}
+	if err := r.List(ctx, list, client.MatchingFields{loRABindingBaseIndex: key}); err != nil {
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		sib := &list.Items[i]
+		if sib.Namespace == b.Namespace && sib.Name == b.Name {
+			continue
+		}
+		if sib.Status.Phase != v1.LoRAPhaseFailed || !sib.DeletionTimestamp.IsZero() {
+			continue
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
+			Namespace: sib.Namespace, Name: sib.Name,
+		}})
+	}
+	return requests
+}
+
 func (r *LoRABindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := mgr.GetFieldIndexer().IndexField(
-		context.Background(), &v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase,
-	); err != nil {
+	if err := ensureFieldIndex(mgr, &v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase); err != nil {
 		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.LoRABinding{}).
-		Watches(&v1.InferenceService{}, handler.EnqueueRequestsFromMapFunc(r.bindingsForBase)).
+		For(&v1.LoRABinding{}, builder.WithPredicates(specOrMetaChangedPredicate())).
+		Watches(&v1.LoRABinding{},
+			handler.EnqueueRequestsFromMapFunc(r.failedSiblingsForBinding),
+			builder.WithPredicates(loRABindingChangedPredicate())).
+		Watches(&v1.InferenceService{},
+			handler.EnqueueRequestsFromMapFunc(r.bindingsForBase),
+			builder.WithPredicates(baseServiceForLoRAPredicate())).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("lorabinding").
 		Complete(r)
 }

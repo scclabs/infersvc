@@ -66,6 +66,13 @@ const (
 	LabelRevision = "infer.scclabs.dev/revision"
 	// LabelIsolate disables external inference traffic when declared on Pods.
 	LabelIsolate = "infer.scclabs.dev/isolated"
+
+	// AnnotationAllowCrossNamespace opts a target InferenceService or ModelArtifact
+	// into cross-namespace references when set to "true".
+	AnnotationAllowCrossNamespace = "infer.scclabs.dev/allow-cross-namespace"
+	// AnnotationAllowedNamespaces specifies a comma-separated allowlist of source
+	// namespaces (or "*") permitted to reference this target resource across namespaces.
+	AnnotationAllowedNamespaces = "infer.scclabs.dev/allowed-namespaces"
 )
 
 // ObjectRef identifies a namespaced Kubernetes object.

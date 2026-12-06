@@ -32,18 +32,24 @@ const (
 
 // UserRateLimits configures per-user RPM, TPM, concurrent stream, and max_tokens caps.
 type UserRateLimits struct {
-	RequestsPerMinute         int32 `json:"requestsPerMinute,omitempty"`
-	TokensPerMinute           int64 `json:"tokensPerMinute,omitempty"`
-	MaxConcurrentStreams      int32 `json:"maxConcurrentStreams,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	RequestsPerMinute int32 `json:"requestsPerMinute,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	TokensPerMinute int64 `json:"tokensPerMinute,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	MaxConcurrentStreams int32 `json:"maxConcurrentStreams,omitempty"`
+	// +kubebuilder:validation:Minimum=0
 	MaxOutputTokensPerRequest int32 `json:"maxOutputTokensPerRequest,omitempty"`
 }
 
 // RateLimitTier defines one named subscription tier and its EPP scheduling priority.
 type RateLimitTier struct {
-	Name             string         `json:"name"`
-	EPPPriorityLevel int32          `json:"eppPriorityLevel,omitempty"`
-	FairnessWeight   int32          `json:"fairnessWeight,omitempty"`
-	LimitsPerUser    UserRateLimits `json:"limitsPerUser"`
+	Name string `json:"name"`
+	// +kubebuilder:validation:Minimum=0
+	EPPPriorityLevel int32 `json:"eppPriorityLevel,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	FairnessWeight int32          `json:"fairnessWeight,omitempty"`
+	LimitsPerUser  UserRateLimits `json:"limitsPerUser"`
 }
 
 // TokenRateLimitPolicySpec defines MaaS RPM/TPM limits and EPP priority mappings.

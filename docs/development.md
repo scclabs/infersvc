@@ -25,7 +25,7 @@ test/samples/                  envtest 样例校验测试
 ```bash
 make manifests generate fmt vet
 make lint
-make test                      # 单元测试与 envtest（离线可直接 go test ./...）
+make test                      # 单元测试与 envtest（纯单元测试可离线运行 go test ./pkg/inferpack/...）
 make helm-lint helm-template
 ```
 

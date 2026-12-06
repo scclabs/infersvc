@@ -5,8 +5,8 @@
 | 依赖 | 要求 | 缺失时 |
 | --- | --- | --- |
 | Kubernetes | 1.28+ | — |
-| Gateway API | `gateway.networking.k8s.io/v1`（`HTTPRoute`） | `ModelRoute` 无法渲染 `HTTPRoute` |
-| Gateway API Inference Extension | `inference.networking.k8s.io/v1`（`InferencePool`） | `InferenceService` 跳过 `InferencePool` 或报告渲染错误 |
+| Gateway API | `gateway.networking.k8s.io/v1`（`HTTPRoute`） | `ModelRoute` 跳过 `HTTPRoute` 应用（`GatewayAPIAbsent`） |
+| Gateway API Inference Extension | `inference.networking.k8s.io/v1`（`InferencePool`） | `InferenceService` 跳过 `InferencePool`（`InferencePoolReady=True / InferencePoolCRDAbsent`）并直接就绪 EPP Service |
 | LeaderWorkerSet | 可选，`leaderworkerset.x-k8s.io/v1` | `MultiNode` 拓扑无法创建 `LWS` |
 | KEDA | 可选，`keda.sh/v1alpha1`（`ScaledObject`） | 配置 `spec.autoscaling` 时需要 |
 | ModelHub | 可选，`modelhub.scclabs.dev/v1alpha1`（`ModelArtifact` / `ModelCache`） | 可改用 `modelRef.pvcName` 直接挂载 PVC |
@@ -66,6 +66,9 @@ Manager CLI 参数（[`cmd/main.go`](../cmd/main.go)）：
 | `--leader-elect` | `false` | 启用 Leader 选举（ID: `infer.scclabs.dev`） |
 | `--enable-http2` | `false` | 为 Metrics 服务启用 HTTP/2 |
 | `--enable-webhooks` | `false` | 启用 `LoRABinding` 准入 Webhook（端口 9443） |
+| `--kube-api-qps` | `100` | Kubernetes API 客户端持续 QPS 上限 |
+| `--kube-api-burst` | `200` | Kubernetes API 客户端突发请求上限 |
+| `--max-concurrent-reconciles` | `8` | 每个控制器的最大并发调谐 Worker 数 |
 
 ## 本地开发部署
 

@@ -83,9 +83,11 @@ spec:
                   properties:
                     eppPriorityLevel:
                       format: int32
+                      minimum: 0
                       type: integer
                     fairnessWeight:
                       format: int32
+                      minimum: 0
                       type: integer
                     limitsPerUser:
                       description: UserRateLimits configures per-user RPM, TPM, concurrent
@@ -93,15 +95,19 @@ spec:
                       properties:
                         maxConcurrentStreams:
                           format: int32
+                          minimum: 0
                           type: integer
                         maxOutputTokensPerRequest:
                           format: int32
+                          minimum: 0
                           type: integer
                         requestsPerMinute:
                           format: int32
+                          minimum: 0
                           type: integer
                         tokensPerMinute:
                           format: int64
+                          minimum: 0
                           type: integer
                       type: object
                     name:

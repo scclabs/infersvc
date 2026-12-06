@@ -19,7 +19,9 @@ package controller
 import (
 	"context"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,25 +36,87 @@ import (
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
-// CacheOptions restricts the manager's Pod informer to Pods carrying
-// LabelManagedBy. The controller watches Pods so billing segments open and
-// close when Pods appear or disappear without a workload status change (#70);
-// without the selector every Pod in the cluster would be listed and cached.
-// Presence of the label is enough: the operator writes it on every Pod it
-// renders. Billing counts still come from APIReader, so a Pod that somehow
-// lacks the label is not miscounted, only unable to trigger a reconcile.
+const lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+
+// CacheOptions restricts the manager's informers to operator-managed workload
+// objects (Pods, Deployments, Services, ConfigMaps) and strips ManagedFields,
+// last-applied-configuration annotations, and heavy unused Pod/Deployment fields
+// to minimize cluster-scale RSS (#70).
 func CacheOptions() cache.Options {
+	managedSelector := managedPodSelector()
 	return cache.Options{
+		DefaultTransform: stripCacheMetadata,
 		ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}: {Label: managedPodSelector()},
+			&corev1.Pod{}: {
+				Label:     managedSelector,
+				Transform: transformCachedPod,
+			},
+			&appsv1.Deployment{}: {
+				Label:     managedSelector,
+				Transform: transformCachedDeployment,
+			},
+			&corev1.Service{}: {
+				Label:     managedSelector,
+				Transform: stripCacheMetadata,
+			},
+			&corev1.ConfigMap{}: {
+				Label:     managedSelector,
+				Transform: stripCacheMetadata,
+			},
 		},
 	}
 }
 
-// managedPodSelector matches any Pod carrying LabelManagedBy. The key is a
-// constant with valid label syntax, so NewRequirement cannot fail.
+func stripCacheMetadata(obj any) (any, error) {
+	if metaObj, ok := obj.(metav1.Object); ok {
+		metaObj.SetManagedFields(nil)
+		if ann := metaObj.GetAnnotations(); len(ann) > 0 {
+			if _, hasLastApplied := ann[lastAppliedConfigAnnotation]; hasLastApplied {
+				delete(ann, lastAppliedConfigAnnotation)
+				if len(ann) == 0 {
+					metaObj.SetAnnotations(nil)
+				} else {
+					metaObj.SetAnnotations(ann)
+				}
+			}
+		}
+	}
+	return obj, nil
+}
+
+// transformCachedPod discards Spec, Annotations, ManagedFields, and Status
+// details other than Phase, retaining only what billingPodPredicate and
+// servicesForPod inspect.
+func transformCachedPod(obj any) (any, error) {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return stripCacheMetadata(obj)
+	}
+	pod.ManagedFields = nil
+	pod.Annotations = nil
+	pod.OwnerReferences = nil
+	pod.Finalizers = nil
+	pod.Spec = corev1.PodSpec{}
+	pod.Status = corev1.PodStatus{Phase: pod.Status.Phase}
+	return pod, nil
+}
+
+// transformCachedDeployment discards the heavy PodTemplateSpec from cached
+// Deployments, keeping only metadata, Replicas, and Status.ReadyReplicas.
+func transformCachedDeployment(obj any) (any, error) {
+	dep, ok := obj.(*appsv1.Deployment)
+	if !ok {
+		return stripCacheMetadata(obj)
+	}
+	_, _ = stripCacheMetadata(dep)
+	dep.Spec.Template = corev1.PodTemplateSpec{}
+	return dep, nil
+}
+
+// managedPodSelector matches objects carrying app.kubernetes.io/managed-by=infersvc.
+// The key and value are constants with valid label syntax, so NewRequirement cannot fail.
 func managedPodSelector() labels.Selector {
-	requirement, err := labels.NewRequirement(v1.LabelManagedBy, selection.Exists, nil)
+	requirement, err := labels.NewRequirement(v1.LabelManagedBy, selection.Equals, []string{v1.ManagedBy})
 	if err != nil {
 		panic("build managed Pod selector: " + err.Error())
 	}

@@ -67,7 +67,22 @@ func (r *InferenceServiceReconciler) resolveInstanceType(ctx context.Context, sv
 }
 
 // conditionInstanceTypeReady reports whether spec.instanceTypeRef resolved.
-const conditionInstanceTypeReady = "InstanceTypeReady"
+const (
+	conditionInstanceTypeReady = "InstanceTypeReady"
+	instanceTypeIndex          = "spec.instanceTypeRef"
+)
+
+func indexInferenceServiceInstanceType(obj client.Object) []string {
+	svc, ok := obj.(*v1.InferenceService)
+	if !ok {
+		return nil
+	}
+	ref := strings.TrimSpace(svc.Spec.InstanceTypeRef)
+	if ref == "" {
+		return nil
+	}
+	return []string{ref}
+}
 
 // markInstanceTypeFailed records an unresolvable reference so clients see the
 // configuration error instead of a workload rendered from zero values.
@@ -82,18 +97,15 @@ func (r *InferenceServiceReconciler) markInstanceTypeFailed(svc *v1.InferenceSer
 }
 
 // servicesForInstanceType maps a flavor change to the InferenceServices that
-// reference it. Flavor changes are rare, so a cluster-wide list is cheap.
+// reference it using the spec.instanceTypeRef field index in O(k).
 func (r *InferenceServiceReconciler) servicesForInstanceType(ctx context.Context, obj client.Object) []reconcile.Request {
 	list := &v1.InferenceServiceList{}
-	if err := r.List(ctx, list); err != nil {
+	if err := r.List(ctx, list, client.MatchingFields{instanceTypeIndex: obj.GetName()}); err != nil {
 		return nil
 	}
-	var out []reconcile.Request
+	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		svc := &list.Items[i]
-		if strings.TrimSpace(svc.Spec.InstanceTypeRef) != obj.GetName() {
-			continue
-		}
 		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{
 			Namespace: svc.Namespace, Name: svc.Name,
 		}})
@@ -104,8 +116,5 @@ func (r *InferenceServiceReconciler) servicesForInstanceType(ctx context.Context
 // reader prefers the direct API reader when one is injected, matching the
 // model-resolution path.
 func (r *InferenceServiceReconciler) reader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
-	}
-	return r.Client
+	return directReader(r.APIReader, r.Client)
 }

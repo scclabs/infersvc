@@ -72,7 +72,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the cluster.
 
 HELM ?= helm
 CHART_DIR ?= charts/infersvc
-CHART_VERSION ?= 0.1.0
+CHART_VERSION ?= 0.3.2
 CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint
