@@ -237,9 +237,16 @@ func (r *InferenceServiceReconciler) reconcileWorkloads(
 	}
 	if svc.Spec.Rollout == nil || svc.Spec.Rollout.Strategy != v1.RolloutCanary ||
 		svc.Spec.Rollout.CanaryWeight == 0 || svc.Spec.Rollout.Action == "rollback" {
-		_ = client.IgnoreNotFound(r.Delete(ctx, &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: svc.Name + "-canary", Namespace: svc.Namespace},
-		}))
+		var canary appsv1.Deployment
+		if err := r.Get(ctx, types.NamespacedName{Name: svc.Name + "-canary", Namespace: svc.Namespace}, &canary); err == nil {
+			if metav1.IsControlledBy(&canary, svc) {
+				if delErr := client.IgnoreNotFound(r.Delete(ctx, &canary)); delErr != nil {
+					return 0, delErr
+				}
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return 0, err
+		}
 		svc.Status.CanaryRevision = ""
 	} else {
 		svc.Status.CanaryRevision = inferpack.RevisionHash(svc) + "-canary"
