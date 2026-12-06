@@ -24,6 +24,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -100,8 +101,21 @@ func applyConfigMapIfChanged(
 	owner client.Object,
 	cm *corev1.ConfigMap,
 ) error {
+	return applyConfigMapIfChangedWithReader(ctx, c, c, scheme, owner, cm)
+}
+
+// applyConfigMapIfChangedWithReader uses reader (which may bypass informer cache)
+// to verify current ConfigMap state before deciding to skip server-side apply.
+func applyConfigMapIfChangedWithReader(
+	ctx context.Context,
+	c client.Client,
+	reader client.Reader,
+	scheme *runtime.Scheme,
+	owner client.Object,
+	cm *corev1.ConfigMap,
+) error {
 	var existing corev1.ConfigMap
-	err := c.Get(ctx, client.ObjectKeyFromObject(cm), &existing)
+	err := reader.Get(ctx, client.ObjectKeyFromObject(cm), &existing)
 	if err == nil &&
 		metav1.IsControlledBy(&existing, owner) &&
 		maps.Equal(existing.Data, cm.Data) &&
@@ -204,13 +218,63 @@ func ensureFieldIndex(mgr ctrl.Manager, obj client.Object, field string, extract
 
 // specOrMetaChangedPredicate triggers reconciliation on Create, Delete, Spec
 // Generation changes, Label changes, or Annotation changes, suppressing status-only
-// update storms.
+// update storms. Do NOT attach this to ConfigMap or Service watches because Kubernetes
+// does not increment metadata.generation when ConfigMap.Data or Service.Spec changes.
 func specOrMetaChangedPredicate() predicate.Predicate {
 	return predicate.Or(
 		predicate.GenerationChangedPredicate{},
 		predicate.LabelChangedPredicate{},
 		predicate.AnnotationChangedPredicate{},
 	)
+}
+
+// configMapChangedPredicate wakes reconcilers on external ConfigMap Data, BinaryData,
+// Labels, Annotations, or OwnerReferences drift even though metadata.generation stays constant.
+func configMapChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+				return true
+			}
+			oldCM, ok1 := e.ObjectOld.(*corev1.ConfigMap)
+			newCM, ok2 := e.ObjectNew.(*corev1.ConfigMap)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return !maps.Equal(oldCM.Data, newCM.Data) ||
+				!equality.Semantic.DeepEqual(oldCM.BinaryData, newCM.BinaryData) ||
+				!maps.Equal(oldCM.Labels, newCM.Labels) ||
+				!maps.Equal(oldCM.Annotations, newCM.Annotations) ||
+				!equality.Semantic.DeepEqual(oldCM.OwnerReferences, newCM.OwnerReferences)
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// serviceChangedPredicate wakes InferenceService on external Service Spec, Labels,
+// Annotations, or OwnerReferences drift while ignoring status-only loadBalancer updates.
+func serviceChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+				return true
+			}
+			oldSvc, ok1 := e.ObjectOld.(*corev1.Service)
+			newSvc, ok2 := e.ObjectNew.(*corev1.Service)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return !equality.Semantic.DeepEqual(oldSvc.Spec, newSvc.Spec) ||
+				!maps.Equal(oldSvc.Labels, newSvc.Labels) ||
+				!maps.Equal(oldSvc.Annotations, newSvc.Annotations) ||
+				!equality.Semantic.DeepEqual(oldSvc.OwnerReferences, newSvc.OwnerReferences)
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }
 
 // deploymentChangedPredicate wakes InferenceService only when an owned Deployment

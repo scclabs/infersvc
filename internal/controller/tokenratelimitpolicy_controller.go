@@ -30,9 +30,15 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/pkg/inferpack"
+)
+
+const (
+	rateLimitGatewayIndex   = "spec.targetGatewayRef"
+	rateLimitGatewayNSIndex = "spec.targetGatewayNamespace"
 )
 
 // TokenRateLimitPolicyReconciler validates rate-limit tiers and materializes ConfigMaps.
@@ -57,9 +63,7 @@ func (r *TokenRateLimitPolicyReconciler) Reconcile(ctx context.Context, req ctrl
 
 	gwNS := defaultNamespace(policy.Spec.TargetGatewayRef.Namespace, policy.Namespace)
 	if gwNS != policy.Namespace {
-		allowed, err := checkReferenceGrants(ctx, directReader(r.APIReader, r.Client), policy.Namespace,
-			v1.GroupVersion.Group, "TokenRateLimitPolicy", gatewayAPIGroup, "Gateway",
-			gwNS, policy.Spec.TargetGatewayRef.Name)
+		allowed, err := authorizeCrossNamespaceGateway(ctx, directReader(r.APIReader, r.Client), &policy)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -122,10 +126,62 @@ func (r *TokenRateLimitPolicyReconciler) markInvalid(
 	return nil
 }
 
+func indexRateLimitGateway(obj client.Object) []string {
+	policy, ok := obj.(*v1.TokenRateLimitPolicy)
+	if !ok {
+		return nil
+	}
+	gwNS := defaultNamespace(policy.Spec.TargetGatewayRef.Namespace, policy.Namespace)
+	return []string{gwNS + "/" + policy.Spec.TargetGatewayRef.Name}
+}
+
+func indexRateLimitGatewayNamespace(obj client.Object) []string {
+	policy, ok := obj.(*v1.TokenRateLimitPolicy)
+	if !ok {
+		return nil
+	}
+	gwNS := defaultNamespace(policy.Spec.TargetGatewayRef.Namespace, policy.Namespace)
+	if gwNS == policy.Namespace {
+		return nil
+	}
+	return []string{gwNS}
+}
+
+func (r *TokenRateLimitPolicyReconciler) policiesForIndex(ctx context.Context, field, value string) []reconcile.Request {
+	policies := &v1.TokenRateLimitPolicyList{}
+	if err := r.List(ctx, policies, client.MatchingFields{field: value}); err != nil {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(policies.Items))
+	for i := range policies.Items {
+		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
+			Namespace: policies.Items[i].Namespace, Name: policies.Items[i].Name,
+		}})
+	}
+	return reqs
+}
+
+func (r *TokenRateLimitPolicyReconciler) policiesForGateway(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.policiesForIndex(ctx, rateLimitGatewayIndex, obj.GetNamespace()+"/"+obj.GetName())
+}
+
+func (r *TokenRateLimitPolicyReconciler) policiesForReferenceGrant(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.policiesForIndex(ctx, rateLimitGatewayNSIndex, obj.GetNamespace())
+}
+
 func (r *TokenRateLimitPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := ensureFieldIndex(mgr, &v1.TokenRateLimitPolicy{}, rateLimitGatewayIndex, indexRateLimitGateway); err != nil {
+		return err
+	}
+	if err := ensureFieldIndex(mgr, &v1.TokenRateLimitPolicy{}, rateLimitGatewayNSIndex, indexRateLimitGatewayNamespace); err != nil {
+		return err
+	}
+	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.TokenRateLimitPolicy{}, builder.WithPredicates(specOrMetaChangedPredicate())).
-		Owns(&corev1.ConfigMap{}, builder.WithPredicates(specOrMetaChangedPredicate())).
+		Owns(&corev1.ConfigMap{}, builder.WithPredicates(configMapChangedPredicate()))
+	bldr = watchFirstInstalledGVK(mgr, bldr, referenceGrantObjectGVKs, r.policiesForReferenceGrant)
+	bldr = watchFirstInstalledGVK(mgr, bldr, gatewayGVKs, r.policiesForGateway)
+	return bldr.
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("tokenratelimitpolicy").
 		Complete(r)

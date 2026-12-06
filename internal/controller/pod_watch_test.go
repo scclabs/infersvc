@@ -123,6 +123,7 @@ var _ = Describe("Pod watch filtering (issue #70)", func() {
 				Expect(found).To(BeTrue(), "expected ByObject entry for %T", key)
 				Expect(matched.Label).NotTo(BeNil())
 				Expect(matched.Label.Matches(labels.Set{v1.LabelManagedBy: v1.ManagedBy})).To(BeTrue())
+				Expect(matched.Label.Matches(labels.Set{v1.LabelManagedBy: "Helm"})).To(BeFalse())
 				Expect(matched.Label.Matches(labels.Set{})).To(BeFalse())
 				Expect(matched.Label.Matches(labels.Set{"app": "other"})).To(BeFalse())
 				Expect(matched.Transform).NotTo(BeNil())

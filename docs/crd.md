@@ -190,10 +190,11 @@ spec:
 
 默认情况下，跨命名空间引用（`InferenceService.spec.modelRef`、`LoRABinding.spec.{targetBaseServiceRef,adapterArtifactRef}`、`RolloutChannel.spec.{rolloutServiceRef,trainTaskRef}`、`ModelRoute.spec.{backends,fallbackServiceRef}`、`TokenRateLimitPolicy.spec.targetGatewayRef`）采用**默认拒绝（fail-closed）**策略，需通过以下任一方式在**目标侧**显式授权：
 
-1. 在目标 `InferenceService` 或 `ModelArtifact` 上配置注解：
+1. 在目标 `InferenceService`、`ModelArtifact` 或 `Gateway` 上配置注解：
    - `infer.scclabs.dev/allow-cross-namespace: "true"`（允许所有命名空间引用）；或
    - `infer.scclabs.dev/allowed-namespaces: "forge-acme,infer-shared"`（逗号分隔的允许源命名空间列表，支持 `"*"`）。
-2. 在目标命名空间创建 Gateway API `ReferenceGrant`（`gateway.networking.k8s.io/v1beta1`），显式放行来源命名空间与 Kind。
+2. 在目标命名空间创建 Gateway API `ReferenceGrant`（`gateway.networking.k8s.io/v1beta1` 或 `v1`），显式放行来源命名空间与 Kind（跨命名空间 `trainTaskRef` 目标 `to` 为 `group: trainjob.scclabs.dev, kind: TrainTask`）。
+3. 对于共享 Gateway（`TokenRateLimitPolicy.spec.targetGatewayRef`），若目标 `Gateway` 的 `spec.listeners[].allowedRoutes.namespaces` 为 `All` 或标签 `Selector` 匹配策略所属命名空间，同样视为已授权。
 
 ## 伴生资源代管
 

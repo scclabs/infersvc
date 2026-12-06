@@ -71,7 +71,7 @@ func (r *RolloutChannelReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	trainNS := defaultNamespace(ch.Spec.TrainTaskRef.Namespace, ch.Namespace)
 	if trainNS != ch.Namespace {
 		allowed, err := checkReferenceGrants(ctx, r.reader(), ch.Namespace, v1.GroupVersion.Group,
-			"RolloutChannel", "", "TrainTask", trainNS, ch.Spec.TrainTaskRef.Name)
+			"RolloutChannel", trainJobAPIGroup, "TrainTask", trainNS, ch.Spec.TrainTaskRef.Name)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -220,7 +220,7 @@ func (r *RolloutChannelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1.RolloutChannel{}, builder.WithPredicates(specOrMetaChangedPredicate())).
-		Owns(&corev1.ConfigMap{}, builder.WithPredicates(specOrMetaChangedPredicate())).
+		Owns(&corev1.ConfigMap{}, builder.WithPredicates(configMapChangedPredicate())).
 		Watches(&v1.InferenceService{},
 			handler.EnqueueRequestsFromMapFunc(r.channelsForService),
 			builder.WithPredicates(specOrMetaChangedPredicate())).

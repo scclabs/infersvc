@@ -113,10 +113,10 @@ func transformCachedDeployment(obj any) (any, error) {
 	return dep, nil
 }
 
-// managedPodSelector matches any object carrying LabelManagedBy. The key is a
-// constant with valid label syntax, so NewRequirement cannot fail.
+// managedPodSelector matches objects carrying app.kubernetes.io/managed-by=infersvc.
+// The key and value are constants with valid label syntax, so NewRequirement cannot fail.
 func managedPodSelector() labels.Selector {
-	requirement, err := labels.NewRequirement(v1.LabelManagedBy, selection.Exists, nil)
+	requirement, err := labels.NewRequirement(v1.LabelManagedBy, selection.Equals, []string{v1.ManagedBy})
 	if err != nil {
 		panic("build managed Pod selector: " + err.Error())
 	}

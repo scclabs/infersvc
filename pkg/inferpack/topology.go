@@ -206,7 +206,7 @@ func RevisionHash(svc *v1.InferenceService) string {
 func ValidateInferenceService(svc *v1.InferenceService) error {
 	if svc.Spec.Engine.GPUMemoryUtilization != "" {
 		f, err := strconv.ParseFloat(strings.TrimSpace(svc.Spec.Engine.GPUMemoryUtilization), 64)
-		if err != nil || f <= 0 || f > 1 {
+		if err != nil || !(f > 0 && f <= 1) {
 			return fmt.Errorf("spec.engine.gpuMemoryUtilization %q must be a number in (0, 1]",
 				svc.Spec.Engine.GPUMemoryUtilization)
 		}

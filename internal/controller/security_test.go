@@ -19,7 +19,9 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/pkg/inferpack"
@@ -434,4 +437,384 @@ func TestCacheTransformStripsHeavyFields(t *testing.T) {
 		t.Fatal("expected DefaultTransform to be set")
 	}
 	_ = inferpack.DefaultServingPort
+}
+
+func TestLoRABindingConcurrentSerializationAndVictimConfigMapUntouched(t *testing.T) {
+	s := modelhubScheme(t)
+	ctx := context.Background()
+
+	baseSvc := &v1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-base", Namespace: "infer-shared"},
+		Spec: v1.InferenceServiceSpec{
+			PoolMode: v1.PoolModeSharedMultiLoRA,
+			Engine:   v1.InferEngineSpec{Image: testEngineImage},
+			MultiLoRA: &v1.MultiLoRASpec{
+				Enabled: true,
+			},
+		},
+	}
+
+	const nBindings = 8
+	objs := make([]client.Object, 0, nBindings+5)
+	objs = append(objs, baseSvc)
+	bindings := make([]*v1.LoRABinding, 0, nBindings)
+	for i := range nBindings {
+		b := &v1.LoRABinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("adapter-%d", i),
+				Namespace: "infer-shared",
+			},
+			Spec: v1.LoRABindingSpec{
+				ExposedModelName:     fmt.Sprintf("org/model-%d", i),
+				AdapterArtifactRef:   v1.ObjectRef{Name: fmt.Sprintf("art-%d", i)},
+				TargetBaseServiceRef: v1.ObjectRef{Name: "shared-base"},
+			},
+		}
+		objs = append(objs, b)
+		bindings = append(bindings, b)
+	}
+
+	// Denied cross-namespace binding on a clean victim service must NOT create ConfigMap.
+	victimSvc := &v1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "victim-base", Namespace: "victim-ns"},
+		Spec: v1.InferenceServiceSpec{
+			PoolMode:  v1.PoolModeSharedMultiLoRA,
+			Engine:    v1.InferEngineSpec{Image: testEngineImage},
+			MultiLoRA: &v1.MultiLoRASpec{Enabled: true},
+		},
+	}
+	deniedBinding := &v1.LoRABinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "evil-bind", Namespace: "evil-ns"},
+		Spec: v1.LoRABindingSpec{
+			ExposedModelName:     "evil/model",
+			AdapterArtifactRef:   v1.ObjectRef{Name: "evil-art"},
+			TargetBaseServiceRef: v1.ObjectRef{Namespace: "victim-ns", Name: "victim-base"},
+		},
+	}
+	objs = append(objs, victimSvc, deniedBinding)
+
+	// Two brand-new bindings claiming identical ExposedModelName concurrently.
+	dupA := &v1.LoRABinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "dup-a", Namespace: "infer-shared"},
+		Spec: v1.LoRABindingSpec{
+			ExposedModelName:     "org/shared-name",
+			AdapterArtifactRef:   v1.ObjectRef{Name: "art-dup-a"},
+			TargetBaseServiceRef: v1.ObjectRef{Name: "shared-base"},
+		},
+	}
+	dupB := &v1.LoRABinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "dup-b", Namespace: "infer-shared"},
+		Spec: v1.LoRABindingSpec{
+			ExposedModelName:     "org/shared-name",
+			AdapterArtifactRef:   v1.ObjectRef{Name: "art-dup-b"},
+			TargetBaseServiceRef: v1.ObjectRef{Name: "shared-base"},
+		},
+	}
+	objs = append(objs, dupA, dupB)
+
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
+		WithStatusSubresource(&v1.LoRABinding{}).
+		WithObjects(objs...).
+		Build()
+	r := &LoRABindingReconciler{Client: c, APIReader: c, Scheme: s}
+
+	// Reconcile all 8 distinct + 2 conflicting bindings concurrently.
+	allToRun := append(bindings, dupA, dupB)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, len(allToRun))
+	for _, b := range allToRun {
+		wg.Add(1)
+		go func(target client.ObjectKey) {
+			defer wg.Done()
+			<-start
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: target}); err != nil {
+				errs <- err
+			}
+		}(client.ObjectKeyFromObject(b))
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent reconcile error: %v", err)
+	}
+
+	var cm corev1.ConfigMap
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "infer-shared", Name: "shared-base-lora-bindings"}, &cm); err != nil {
+		t.Fatalf("expected ConfigMap: %v", err)
+	}
+	var adapters []string
+	if err := json.Unmarshal([]byte(cm.Data["adapters.json"]), &adapters); err != nil {
+		t.Fatal(err)
+	}
+	// Expect all 8 distinct + exactly 1 winner of org/shared-name = 9 entries.
+	if len(adapters) != nBindings+1 {
+		t.Fatalf("expected %d adapters (no lost writes), got %d: %v", nBindings+1, len(adapters), adapters)
+	}
+
+	var gotDupA, gotDupB v1.LoRABinding
+	_ = c.Get(ctx, client.ObjectKeyFromObject(dupA), &gotDupA)
+	_ = c.Get(ctx, client.ObjectKeyFromObject(dupB), &gotDupB)
+	activeCount, dupFailCount := 0, 0
+	for _, b := range []v1.LoRABinding{gotDupA, gotDupB} {
+		switch b.Status.Phase {
+		case v1.LoRAPhaseActive:
+			activeCount++
+		case v1.LoRAPhaseFailed:
+			if cond := meta.FindStatusCondition(b.Status.Conditions, condReady); cond != nil && cond.Reason == "DuplicateExposedModelName" {
+				dupFailCount++
+			}
+		}
+	}
+	if activeCount != 1 || dupFailCount != 1 {
+		t.Fatalf("expected 1 Active + 1 DuplicateExposedModelName, got A=%q B=%q",
+			gotDupA.Status.Phase, gotDupB.Status.Phase)
+	}
+
+	// Denied never-active cross-namespace binding must NOT create victim ConfigMap.
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(deniedBinding)}); err != nil {
+		t.Fatalf("reconcile deniedBinding: %v", err)
+	}
+	var victimCM corev1.ConfigMap
+	err := c.Get(ctx, types.NamespacedName{Namespace: "victim-ns", Name: "victim-base-lora-bindings"}, &victimCM)
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("expected victim ConfigMap not found (denied never-active must not write), got err=%v", err)
+	}
+}
+
+func TestConfigMapAndServiceDriftPredicatesIgnoreUnchangedGeneration(t *testing.T) {
+	cmPred := configMapChangedPredicate()
+	oldCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "cm", Namespace: "ns", Generation: 0},
+		Data:       map[string]string{"k": "v1"},
+	}
+	newCM := oldCM.DeepCopy()
+	newCM.Data["k"] = "tampered"
+	if !cmPred.Update(event.UpdateEvent{ObjectOld: oldCM, ObjectNew: newCM}) {
+		t.Fatal("configMapChangedPredicate must trigger when Data changes with identical Generation")
+	}
+	if cmPred.Update(event.UpdateEvent{ObjectOld: oldCM, ObjectNew: oldCM.DeepCopy()}) {
+		t.Fatal("configMapChangedPredicate must ignore identical ConfigMap updates")
+	}
+
+	svcPred := serviceChangedPredicate()
+	oldSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "ns", Generation: 1},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "vllm"},
+			Ports:    []corev1.ServicePort{{Port: 8000}},
+		},
+	}
+	tamperedSvc := oldSvc.DeepCopy()
+	tamperedSvc.Spec.Ports[0].Port = 9999
+	if !svcPred.Update(event.UpdateEvent{ObjectOld: oldSvc, ObjectNew: tamperedSvc}) {
+		t.Fatal("serviceChangedPredicate must trigger when Spec changes with identical Generation")
+	}
+	statusOnlySvc := oldSvc.DeepCopy()
+	statusOnlySvc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "1.2.3.4"}}
+	if svcPred.Update(event.UpdateEvent{ObjectOld: oldSvc, ObjectNew: statusOnlySvc}) {
+		t.Fatal("serviceChangedPredicate must suppress status-only Service updates")
+	}
+}
+
+func TestModelRouteAndTokenRateLimitWatchIndexAndSharedGateway(t *testing.T) {
+	s := modelhubScheme(t)
+	gwGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "Gateway"}
+	grantGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"}
+	s.AddKnownTypeWithName(gwGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "GatewayList"}, &unstructured.UnstructuredList{})
+	s.AddKnownTypeWithName(grantGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrantList"}, &unstructured.UnstructuredList{})
+
+	ctx := context.Background()
+
+	// 1. ModelRoute index + watch mapping reconciles on target InferenceService / ReferenceGrant change.
+	targetSvc := &v1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-llm", Namespace: "infer-shared"},
+		Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+	}
+	unrelatedSvc := &v1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "other-llm", Namespace: "infer-shared"},
+		Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+	}
+	route := &v1.ModelRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "tenant-route", Namespace: "tenant-a"},
+		Spec: v1.ModelRouteSpec{
+			ModelName: "shared",
+			Backends:  []v1.RouteBackend{{ServiceRef: v1.ObjectRef{Namespace: "infer-shared", Name: "shared-llm"}, Weight: 100}},
+		},
+	}
+
+	// 2. Shared Gateway cases: All, Selector, and Same.
+	sharedGW := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "Gateway",
+		"metadata":   map[string]any{"name": "agentgateway-proxy", "namespace": "llmapi"},
+		"spec": map[string]any{
+			"listeners": []any{map[string]any{
+				"name": "http",
+				"allowedRoutes": map[string]any{
+					"namespaces": map[string]any{"from": "All"},
+				},
+			}},
+		},
+	}}
+	selectorGW := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "Gateway",
+		"metadata":   map[string]any{"name": "sel-gw", "namespace": "llmapi"},
+		"spec": map[string]any{
+			"listeners": []any{map[string]any{
+				"name": "http",
+				"allowedRoutes": map[string]any{
+					"namespaces": map[string]any{
+						"from": "Selector",
+						"selector": map[string]any{
+							"matchLabels": map[string]any{"team": "alpha"},
+						},
+					},
+				},
+			}},
+		},
+	}}
+	sameGW := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "Gateway",
+		"metadata":   map[string]any{"name": "same-gw", "namespace": "llmapi"},
+		"spec": map[string]any{
+			"listeners": []any{map[string]any{
+				"name": "http",
+				"allowedRoutes": map[string]any{
+					"namespaces": map[string]any{"from": "Same"},
+				},
+			}},
+		},
+	}}
+	tenantNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "tenant-a", Labels: map[string]string{"team": "alpha"}},
+	}
+
+	makePolicy := func(name, gwName string) *v1.TokenRateLimitPolicy {
+		return &v1.TokenRateLimitPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "tenant-a"},
+			Spec: v1.TokenRateLimitPolicySpec{
+				TargetGatewayRef: v1.ObjectRef{Namespace: "llmapi", Name: gwName},
+				DefaultTier:      "free",
+				Tiers: []v1.RateLimitTier{{
+					Name:          "free",
+					LimitsPerUser: v1.UserRateLimits{RequestsPerMinute: 60},
+				}},
+			},
+		}
+	}
+	polAll := makePolicy("pol-all", "agentgateway-proxy")
+	polSel := makePolicy("pol-sel", "sel-gw")
+	polSame := makePolicy("pol-same", "same-gw")
+
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithIndex(&v1.ModelRoute{}, modelRouteServiceIndex, indexModelRouteServices).
+		WithIndex(&v1.ModelRoute{}, modelRouteTargetNSIndex, indexModelRouteTargetNamespaces).
+		WithIndex(&v1.TokenRateLimitPolicy{}, rateLimitGatewayIndex, indexRateLimitGateway).
+		WithIndex(&v1.TokenRateLimitPolicy{}, rateLimitGatewayNSIndex, indexRateLimitGatewayNamespace).
+		WithStatusSubresource(&v1.TokenRateLimitPolicy{}).
+		WithObjects(targetSvc, unrelatedSvc, route, sharedGW, selectorGW, sameGW, tenantNS, polAll, polSel, polSame).
+		Build()
+
+	mrRec := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s}
+	if reqs := mrRec.routesForService(ctx, targetSvc); len(reqs) != 1 || reqs[0].Name != "tenant-route" {
+		t.Fatalf("routesForService(targetSvc) = %v, want [tenant-a/tenant-route]", reqs)
+	}
+	if reqs := mrRec.routesForService(ctx, unrelatedSvc); len(reqs) != 0 {
+		t.Fatalf("routesForService(unrelatedSvc) = %v, want empty", reqs)
+	}
+	grantInShared := &unstructured.Unstructured{}
+	grantInShared.SetNamespace("infer-shared")
+	if reqs := mrRec.routesForReferenceGrant(ctx, grantInShared); len(reqs) != 1 || reqs[0].Name != "tenant-route" {
+		t.Fatalf("routesForReferenceGrant = %v, want [tenant-a/tenant-route]", reqs)
+	}
+
+	trlpRec := &TokenRateLimitPolicyReconciler{Client: c, APIReader: c, Scheme: s}
+	if reqs := trlpRec.policiesForGateway(ctx, sharedGW); len(reqs) != 1 || reqs[0].Name != "pol-all" {
+		t.Fatalf("policiesForGateway(sharedGW) = %v, want [tenant-a/pol-all]", reqs)
+	}
+	grantInGW := &unstructured.Unstructured{}
+	grantInGW.SetNamespace("llmapi")
+	if reqs := trlpRec.policiesForReferenceGrant(ctx, grantInGW); len(reqs) != 3 {
+		t.Fatalf("policiesForReferenceGrant(llmapi) = %v, want 3 policies", reqs)
+	}
+
+	for _, p := range []*v1.TokenRateLimitPolicy{polAll, polSel, polSame} {
+		if _, err := trlpRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)}); err != nil {
+			t.Fatalf("reconcile %s: %v", p.Name, err)
+		}
+	}
+	assertPolPhase := func(p *v1.TokenRateLimitPolicy, want v1.RateLimitPolicyPhase) {
+		t.Helper()
+		var got v1.TokenRateLimitPolicy
+		if err := c.Get(ctx, client.ObjectKeyFromObject(p), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != want {
+			t.Fatalf("%s phase = %q, want %q (%s)", p.Name, got.Status.Phase, want, got.Status.Message)
+		}
+	}
+	assertPolPhase(polAll, v1.RateLimitPhaseActive)
+	assertPolPhase(polSel, v1.RateLimitPhaseActive)
+	assertPolPhase(polSame, v1.RateLimitPhaseInvalid)
+}
+
+func TestRolloutChannelTrainTaskReferenceGrantGroup(t *testing.T) {
+	s := modelhubScheme(t)
+	grantGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"}
+	s.AddKnownTypeWithName(grantGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrantList"}, &unstructured.UnstructuredList{})
+
+	rlSvc := &v1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "rl-pool", Namespace: "tenant-a"},
+		Spec:       v1.InferenceServiceSpec{PoolMode: v1.PoolModeRLRollout, Engine: v1.InferEngineSpec{Image: testEngineImage}},
+	}
+	grant := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1beta1",
+		"kind":       "ReferenceGrant",
+		"metadata":   map[string]any{"name": "allow-traintask", "namespace": "train-ns"},
+		"spec": map[string]any{
+			"from": []any{map[string]any{
+				"group":     v1.GroupVersion.Group,
+				"kind":      "RolloutChannel",
+				"namespace": "tenant-a",
+			}},
+			"to": []any{map[string]any{
+				"group": trainJobAPIGroup,
+				"kind":  "TrainTask",
+				"name":  "grpo-run",
+			}},
+		},
+	}}
+	grant.SetGroupVersionKind(grantGVK)
+	ch := &v1.RolloutChannel{
+		ObjectMeta: metav1.ObjectMeta{Name: "chan", Namespace: "tenant-a"},
+		Spec: v1.RolloutChannelSpec{
+			TrainTaskRef:        v1.ObjectRef{Namespace: "train-ns", Name: "grpo-run"},
+			RolloutServiceRef:   v1.ObjectRef{Name: "rl-pool"},
+			TargetPolicyVersion: "step-10",
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithStatusSubresource(&v1.RolloutChannel{}).
+		WithObjects(rlSvc, grant, ch).
+		Build()
+	r := &RolloutChannelReconciler{Client: c, APIReader: c, Scheme: s}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ch)}); err != nil {
+		t.Fatalf("reconcile RolloutChannel: %v", err)
+	}
+	var got v1.RolloutChannel
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(ch), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase == v1.RolloutChannelFaulted {
+		t.Fatalf("expected RolloutChannel allowed by %s ReferenceGrant, got Faulted (%s)", trainJobAPIGroup, got.Status.Message)
+	}
 }

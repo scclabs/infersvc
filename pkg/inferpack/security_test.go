@@ -96,6 +96,24 @@ func TestValidateInferenceServiceRejectsPathTraversalAndBadUtilization(t *testin
 			},
 		},
 		{
+			name: "modelRef.mountPath /etc",
+			mutate: func(s *v1.InferenceService) {
+				s.Spec.ModelRef.MountPath = "/etc"
+			},
+		},
+		{
+			name: "modelRef.mountPath relative",
+			mutate: func(s *v1.InferenceService) {
+				s.Spec.ModelRef.MountPath = "models/qwen"
+			},
+		},
+		{
+			name: "modelRef.mountPath control char",
+			mutate: func(s *v1.InferenceService) {
+				s.Spec.ModelRef.MountPath = "/models\nid"
+			},
+		},
+		{
 			name: "extra volume subPath traversal",
 			mutate: func(s *v1.InferenceService) {
 				s.Spec.Volumes = []v1.InferVolume{{
@@ -121,6 +139,18 @@ func TestValidateInferenceServiceRejectsPathTraversalAndBadUtilization(t *testin
 			name: "gpuMemoryUtilization out of range",
 			mutate: func(s *v1.InferenceService) {
 				s.Spec.Engine.GPUMemoryUtilization = "1.5"
+			},
+		},
+		{
+			name: "gpuMemoryUtilization NaN",
+			mutate: func(s *v1.InferenceService) {
+				s.Spec.Engine.GPUMemoryUtilization = "NaN"
+			},
+		},
+		{
+			name: "gpuMemoryUtilization +Inf",
+			mutate: func(s *v1.InferenceService) {
+				s.Spec.Engine.GPUMemoryUtilization = "+Inf"
 			},
 		},
 	}

@@ -31,9 +31,16 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/pkg/inferpack"
+)
+
+const (
+	modelRouteServiceIndex  = "spec.referencedServices"
+	modelRouteTargetNSIndex = "spec.targetNamespaces"
 )
 
 // ModelRouteReconciler compiles ModelRoute resources into Gateway API HTTPRoutes.
@@ -169,9 +176,97 @@ func (r *ModelRouteReconciler) reader() client.Reader {
 	return directReader(r.APIReader, r.Client)
 }
 
+func indexModelRouteServices(obj client.Object) []string {
+	route, ok := obj.(*v1.ModelRoute)
+	if !ok {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(route.Spec.Backends)+1)
+	keys := make([]string, 0, len(route.Spec.Backends)+1)
+	addRef := func(ref v1.ObjectRef) {
+		if ref.Name == "" {
+			return
+		}
+		key := defaultNamespace(ref.Namespace, route.Namespace) + "/" + ref.Name
+		if _, exists := seen[key]; !exists {
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+	}
+	for _, b := range route.Spec.Backends {
+		addRef(b.ServiceRef)
+	}
+	if fb := route.Spec.FallbackServiceRef; fb != nil {
+		addRef(*fb)
+	}
+	return keys
+}
+
+func indexModelRouteTargetNamespaces(obj client.Object) []string {
+	route, ok := obj.(*v1.ModelRoute)
+	if !ok {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(route.Spec.Backends)+1)
+	namespaces := make([]string, 0, len(route.Spec.Backends)+1)
+	addNS := func(ref v1.ObjectRef) {
+		if ref.Name == "" {
+			return
+		}
+		ns := defaultNamespace(ref.Namespace, route.Namespace)
+		if ns == route.Namespace {
+			return
+		}
+		if _, exists := seen[ns]; !exists {
+			seen[ns] = struct{}{}
+			namespaces = append(namespaces, ns)
+		}
+	}
+	for _, b := range route.Spec.Backends {
+		addNS(b.ServiceRef)
+	}
+	if fb := route.Spec.FallbackServiceRef; fb != nil {
+		addNS(*fb)
+	}
+	return namespaces
+}
+
+func (r *ModelRouteReconciler) routesForIndex(ctx context.Context, field, value string) []reconcile.Request {
+	routes := &v1.ModelRouteList{}
+	if err := r.List(ctx, routes, client.MatchingFields{field: value}); err != nil {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(routes.Items))
+	for i := range routes.Items {
+		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
+			Namespace: routes.Items[i].Namespace, Name: routes.Items[i].Name,
+		}})
+	}
+	return reqs
+}
+
+func (r *ModelRouteReconciler) routesForService(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.routesForIndex(ctx, modelRouteServiceIndex, obj.GetNamespace()+"/"+obj.GetName())
+}
+
+func (r *ModelRouteReconciler) routesForReferenceGrant(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.routesForIndex(ctx, modelRouteTargetNSIndex, obj.GetNamespace())
+}
+
 func (r *ModelRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := ensureFieldIndex(mgr, &v1.ModelRoute{}, modelRouteServiceIndex, indexModelRouteServices); err != nil {
+		return err
+	}
+	if err := ensureFieldIndex(mgr, &v1.ModelRoute{}, modelRouteTargetNSIndex, indexModelRouteTargetNamespaces); err != nil {
+		return err
+	}
+	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.ModelRoute{}, builder.WithPredicates(specOrMetaChangedPredicate())).
+		Watches(&v1.InferenceService{},
+			handler.EnqueueRequestsFromMapFunc(r.routesForService),
+			builder.WithPredicates(specOrMetaChangedPredicate()))
+	bldr = watchFirstInstalledGVK(mgr, bldr, referenceGrantObjectGVKs, r.routesForReferenceGrant)
+	return bldr.
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("modelroute").
 		Complete(r)
