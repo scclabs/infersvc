@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -105,10 +106,13 @@ func RateLimitConfigMapName(policyName string) string {
 
 // RenderRateLimitConfigMap validates and serializes policy tiers into a deterministic ConfigMap.
 func RenderRateLimitConfigMap(policy *v1.TokenRateLimitPolicy) (*corev1.ConfigMap, error) {
+	if strings.TrimSpace(policy.Spec.TargetGatewayRef.Name) == "" {
+		return nil, fmt.Errorf("spec.targetGatewayRef.name must not be empty")
+	}
 	if len(policy.Spec.Tiers) == 0 {
 		return nil, fmt.Errorf("spec.tiers must define at least one tier")
 	}
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(policy.Spec.Tiers))
 	tierNames := make([]string, 0, len(policy.Spec.Tiers))
 	for _, tier := range policy.Spec.Tiers {
 		if tier.Name == "" {
@@ -116,6 +120,14 @@ func RenderRateLimitConfigMap(policy *v1.TokenRateLimitPolicy) (*corev1.ConfigMa
 		}
 		if seen[tier.Name] {
 			return nil, fmt.Errorf("duplicate tier name %q", tier.Name)
+		}
+		if tier.EPPPriorityLevel < 0 || tier.FairnessWeight < 0 {
+			return nil, fmt.Errorf("tier %q priority and fairness weight must be non-negative", tier.Name)
+		}
+		lim := tier.LimitsPerUser
+		if lim.RequestsPerMinute < 0 || lim.TokensPerMinute < 0 ||
+			lim.MaxConcurrentStreams < 0 || lim.MaxOutputTokensPerRequest < 0 {
+			return nil, fmt.Errorf("tier %q limitsPerUser values must be non-negative", tier.Name)
 		}
 		seen[tier.Name] = true
 		tierNames = append(tierNames, tier.Name)

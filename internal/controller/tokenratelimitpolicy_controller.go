@@ -18,14 +18,18 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/pkg/inferpack"
@@ -34,7 +38,9 @@ import (
 // TokenRateLimitPolicyReconciler validates rate-limit tiers and materializes ConfigMaps.
 type TokenRateLimitPolicyReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	APIReader               client.Reader
+	Scheme                  *runtime.Scheme
+	MaxConcurrentReconciles int
 }
 
 func (r *TokenRateLimitPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -46,21 +52,29 @@ func (r *TokenRateLimitPolicyReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, nil
 	}
 
+	origStatus := policy.Status.DeepCopy()
 	policy.Status.ObservedGeneration = policy.Generation
+
+	gwNS := defaultNamespace(policy.Spec.TargetGatewayRef.Namespace, policy.Namespace)
+	if gwNS != policy.Namespace {
+		allowed, err := checkReferenceGrants(ctx, directReader(r.APIReader, r.Client), policy.Namespace,
+			v1.GroupVersion.Group, "TokenRateLimitPolicy", gatewayAPIGroup, "Gateway",
+			gwNS, policy.Spec.TargetGatewayRef.Name)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !allowed {
+			return ctrl.Result{}, r.markInvalid(ctx, &policy, origStatus, crossNamespaceDeniedReason,
+				fmt.Sprintf("Cross-namespace TargetGatewayRef %s/%s is not authorized by target policy",
+					gwNS, policy.Spec.TargetGatewayRef.Name))
+		}
+	}
+
 	cm, err := inferpack.RenderRateLimitConfigMap(&policy)
 	if err != nil {
-		policy.Status.Phase = v1.RateLimitPhaseInvalid
-		policy.Status.Message = err.Error()
-		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
-			Type: condReady, Status: metav1.ConditionFalse, Reason: "InvalidPolicy",
-			Message: err.Error(), ObservedGeneration: policy.Generation,
-		})
-		return ctrl.Result{}, r.Status().Update(ctx, &policy)
+		return ctrl.Result{}, r.markInvalid(ctx, &policy, origStatus, "InvalidPolicy", err.Error())
 	}
-	if err := controllerutil.SetControllerReference(&policy, cm, r.Scheme); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := serverSideApply(ctx, r.Client, cm); err != nil {
+	if err := applyConfigMapIfChanged(ctx, r.Client, r.Scheme, &policy, cm); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -71,13 +85,48 @@ func (r *TokenRateLimitPolicyReconciler) Reconcile(ctx context.Context, req ctrl
 		Type: condReady, Status: metav1.ConditionTrue, Reason: "Active",
 		Message: "Token rate limit policy active", ObservedGeneration: policy.Generation,
 	})
-	return ctrl.Result{}, r.Status().Update(ctx, &policy)
+	if !equality.Semantic.DeepEqual(origStatus, &policy.Status) {
+		return ctrl.Result{}, r.Status().Update(ctx, &policy)
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *TokenRateLimitPolicyReconciler) markInvalid(
+	ctx context.Context,
+	policy *v1.TokenRateLimitPolicy,
+	origStatus *v1.TokenRateLimitPolicyStatus,
+	reason, msg string,
+) error {
+	var existing corev1.ConfigMap
+	err := r.Get(ctx, types.NamespacedName{
+		Namespace: policy.Namespace, Name: inferpack.RateLimitConfigMapName(policy.Name),
+	}, &existing)
+	if err == nil && metav1.IsControlledBy(&existing, policy) {
+		if delErr := client.IgnoreNotFound(r.Delete(ctx, &existing)); delErr != nil {
+			return delErr
+		}
+	} else if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	policy.Status.Phase = v1.RateLimitPhaseInvalid
+	policy.Status.Message = msg
+	policy.Status.ConfigMapName = ""
+	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+		Type: condReady, Status: metav1.ConditionFalse, Reason: reason,
+		Message: msg, ObservedGeneration: policy.Generation,
+	})
+	if !equality.Semantic.DeepEqual(origStatus, &policy.Status) {
+		return r.Status().Update(ctx, policy)
+	}
+	return nil
 }
 
 func (r *TokenRateLimitPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.TokenRateLimitPolicy{}).
-		Owns(&corev1.ConfigMap{}).
+		For(&v1.TokenRateLimitPolicy{}, builder.WithPredicates(specOrMetaChangedPredicate())).
+		Owns(&corev1.ConfigMap{}, builder.WithPredicates(specOrMetaChangedPredicate())).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("tokenratelimitpolicy").
 		Complete(r)
 }

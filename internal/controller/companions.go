@@ -174,15 +174,22 @@ func (r *InferenceServiceReconciler) deleteCompanion(ctx context.Context, svc *v
 func (r *InferenceServiceReconciler) deleteStaleLoRABindings(ctx context.Context, svc *v1.InferenceService) error {
 	desired := inferpack.LoRABindingCompanionNames(svc)
 	list := &v1.LoRABindingList{}
-	if err := r.List(ctx, list, client.InNamespace(svc.Namespace)); err != nil {
-		return err
+	key := svc.Namespace + "/" + svc.Name
+	if err := r.List(ctx, list, client.MatchingFields{loRABindingBaseIndex: key}); err != nil {
+		if !isFieldSelectorUnsupported(err) {
+			return err
+		}
+		if err := r.List(ctx, list, client.InNamespace(svc.Namespace)); err != nil {
+			return err
+		}
 	}
 	for i := range list.Items {
 		binding := &list.Items[i]
 		if _, ok := desired[binding.Name]; ok {
 			continue
 		}
-		if !metav1.IsControlledBy(binding, svc) || binding.Spec.TargetBaseServiceRef.Name != svc.Name {
+		if binding.Namespace != svc.Namespace || !metav1.IsControlledBy(binding, svc) ||
+			binding.Spec.TargetBaseServiceRef.Name != svc.Name {
 			continue
 		}
 		if err := client.IgnoreNotFound(r.Delete(ctx, binding)); err != nil {

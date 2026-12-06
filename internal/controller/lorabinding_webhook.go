@@ -34,12 +34,12 @@ import (
 // +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha1-lorabinding,mutating=false,failurePolicy=ignore,sideEffects=None,groups=infer.scclabs.dev,resources=lorabindings,verbs=create;update,versions=v1alpha1,name=vlorabinding.kb.io,admissionReviewVersions=v1
 
 // LoRABindingValidator rejects, at admission time, a LoRABinding whose adapter
-// cannot run on its target base: the adapter rank exceeds maxLoRARank, or the
-// adapter was built for a different base digest than the one the base runs.
+// cannot run on its target base: unauthorized cross-namespace references,
+// adapter rank exceeding maxLoRARank, or adapter base digest mismatch.
 //
-// The checks mirror the reconciler. A target that does not exist, is not
-// SharedMultiLoRA, or whose adapter ModelArtifact cannot be read is admitted,
-// and the reconciler reports it in status as before.
+// A same-namespace target that does not exist, is not SharedMultiLoRA, or whose
+// adapter ModelArtifact cannot be read is admitted, and the reconciler reports
+// it in status.
 type LoRABindingValidator struct {
 	// Reader should bypass the informer cache (mgr.GetAPIReader()) so that
 	// ModelArtifact, which is not watched, can be read.
@@ -65,25 +65,57 @@ func (v *LoRABindingValidator) ValidateDelete(_ context.Context, _ *v1.LoRABindi
 }
 
 func (v *LoRABindingValidator) validate(ctx context.Context, b *v1.LoRABinding) error {
-	baseNS := b.Spec.TargetBaseServiceRef.Namespace
-	if baseNS == "" {
-		baseNS = b.Namespace
-	}
+	baseNS := defaultNamespace(b.Spec.TargetBaseServiceRef.Namespace, b.Namespace)
 	var base v1.InferenceService
 	err := v.Reader.Get(ctx, types.NamespacedName{Namespace: baseNS, Name: b.Spec.TargetBaseServiceRef.Name}, &base)
 	if apierrors.IsNotFound(err) {
+		if baseNS != b.Namespace {
+			allowed, authErr := checkReferenceGrants(ctx, v.Reader, b.Namespace, v1.GroupVersion.Group,
+				"LoRABinding", v1.GroupVersion.Group, "InferenceService", baseNS, b.Spec.TargetBaseServiceRef.Name)
+			if authErr != nil {
+				return authErr
+			}
+			if !allowed {
+				return v.invalid(b, field.Forbidden(field.NewPath("spec", "targetBaseServiceRef"),
+					fmt.Sprintf("cross-namespace TargetBaseServiceRef %s/%s is not authorized", baseNS, b.Spec.TargetBaseServiceRef.Name)))
+			}
+		}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if base.Spec.PoolMode != v1.PoolModeSharedMultiLoRA || base.Spec.MultiLoRA == nil || !base.Spec.MultiLoRA.Enabled {
-		return nil
+	if baseNS != b.Namespace {
+		allowed, authErr := authorizeCrossNamespace(ctx, v.Reader, b.Namespace, v1.GroupVersion.Group,
+			"LoRABinding", &base, v1.GroupVersion.Group, "InferenceService", baseNS, base.Name)
+		if authErr != nil {
+			return authErr
+		}
+		if !allowed {
+			return v.invalid(b, field.Forbidden(field.NewPath("spec", "targetBaseServiceRef"),
+				fmt.Sprintf("cross-namespace TargetBaseServiceRef %s/%s is not authorized by target policy", baseNS, base.Name)))
+		}
 	}
 
+	artNS := defaultNamespace(b.Spec.AdapterArtifactRef.Namespace, b.Namespace)
 	art, err := lookupAdapterArtifact(ctx, v.Reader, b)
 	if err != nil {
 		return err
+	}
+	if artNS != b.Namespace {
+		allowed, authErr := authorizeCrossNamespace(ctx, v.Reader, b.Namespace, v1.GroupVersion.Group,
+			"LoRABinding", art, modelDockAPIGroup, "ModelArtifact", artNS, b.Spec.AdapterArtifactRef.Name)
+		if authErr != nil {
+			return authErr
+		}
+		if !allowed {
+			return v.invalid(b, field.Forbidden(field.NewPath("spec", "adapterArtifactRef"),
+				fmt.Sprintf("cross-namespace AdapterArtifactRef %s/%s is not authorized by target policy", artNS, b.Spec.AdapterArtifactRef.Name)))
+		}
+	}
+
+	if base.Spec.PoolMode != v1.PoolModeSharedMultiLoRA || base.Spec.MultiLoRA == nil || !base.Spec.MultiLoRA.Enabled {
+		return nil
 	}
 	if art == nil {
 		return nil
@@ -108,7 +140,6 @@ func (v *LoRABindingValidator) invalid(b *v1.LoRABinding, fe *field.Error) error
 // checkAdapterBaseDigest rejects an adapter whose spec.baseModelRef.ociDigest
 // differs from the digest the target base is running (status.activeModelDigest).
 // Either side being empty means there is nothing to compare, so the check passes.
-// This check runs only at admission; the reconciler does not enforce it.
 func checkAdapterBaseDigest(art *unstructured.Unstructured, baseSvc *v1.InferenceService) error {
 	adapterDigest, _, _ := unstructured.NestedString(art.Object, "spec", "baseModelRef", "ociDigest")
 	running := baseSvc.Status.ActiveModelDigest

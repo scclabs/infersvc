@@ -15,7 +15,15 @@ ModelRoute ────────► ModelRouteReconciler ──► Gateway AP
 TokenRateLimitPolicy ──► TokenRateLimitPolicyReconciler ──► 策略 ConfigMap
 ```
 
-`pkg/inferpack` 为纯函数编译器，无 I/O，负责把 CRD 规格编译为上述 Kubernetes 对象；`internal/controller` 负责资源读取、OwnerReference 管理与状态回写。
+`pkg/inferpack` 为纯函数编译器，无 I/O，负责把 CRD 规格编译为上述 Kubernetes 对象；`internal/controller` 负责资源读取、跨命名空间策略校验、OwnerReference 管理与状态回写。
+
+为支撑千至万级规模集群，管理器缓存通过 `DefaultTransform` 剥离所有对象的 `managedFields` 与 `last-applied-configuration`，对 `Pod`/`Deployment`/`Service`/`ConfigMap` 启用 `app.kubernetes.io/managed-by=infersvc` 标签过滤并裁剪未使用的 `Pod.Spec`/`Deployment.Spec.Template`，并使用 `FieldIndexer`（O(1) 索引查询）与定向 Predicate 消除全量扫描与无意义状态重调谐。
+
+## 安全隔离与工作负载加固
+
+- **跨命名空间默认拒绝**：所有跨命名空间 `ModelRef`、`ModelRoute` 后端、`LoRABinding`、`RolloutChannel` 与 `TokenRateLimitPolicy` 引用必须由目标对象注解（`infer.scclabs.dev/allow-cross-namespace` / `allowed-namespaces`）或 Gateway API `ReferenceGrant` 显式授权。
+- **Pod 安全加固**：推理引擎 Pod 默认禁用 `automountServiceAccountToken`、启用 `RuntimeDefault` seccomp 与 `allowPrivilegeEscalation: false`（`capabilities.drop: ["ALL"]`），并禁止用户环境变量覆盖操作员强制注入的 `VLLM_CACHE_SALT`；EPP Pod 额外启用 `runAsNonRoot: true` 与 `readOnlyRootFilesystem: true`。
+- **启动参数与挂载校验**：`MultiNode` Ray 启动脚本对所有 `vllm serve` 参数执行 POSIX 单引号安全转义并拒绝 `$(...)`/控制字符；控制器拒绝 `subPath` `..` 路径穿越、系统目录挂载与非法 `gpuMemoryUtilization`。
 
 ## 拓扑编译
 

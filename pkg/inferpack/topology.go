@@ -23,8 +23,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"maps"
-	"slices"
+	"path"
 	"strconv"
 	"strings"
 
@@ -68,6 +67,11 @@ const (
 
 	gpuResourceKey  = corev1.ResourceName("nvidia.com/gpu")
 	rdmaResourceKey = corev1.ResourceName("rdma/hca")
+)
+
+var (
+	defaultCPUQty = resource.MustParse("8")
+	defaultMemQty = resource.MustParse("32Gi")
 )
 
 // multiNodeRole identifies which template of a MultiNode LeaderWorkerSet a Pod comes
@@ -173,15 +177,101 @@ func ComputeDesiredPods(svc *v1.InferenceService) int32 {
 
 // RevisionHash computes a deterministic 8-hex-char revision tag for rollout tracking.
 func RevisionHash(svc *v1.InferenceService) string {
-	raw := fmt.Sprintf("%s|%s|%v|%d|%s",
-		svc.Spec.Engine.Image,
-		svc.Spec.Engine.Type,
-		svc.Spec.Engine.ExtraArgs,
-		svc.Spec.Topology.TensorParallelSize,
-		svc.Spec.ModelRef.Name+":"+svc.Spec.ModelRef.PVCName,
-	)
-	sum := sha256.Sum256([]byte(raw))
+	h := sha256.New()
+	_, _ = h.Write([]byte(svc.Spec.Engine.Image))
+	_, _ = h.Write([]byte{'|'})
+	_, _ = h.Write([]byte(svc.Spec.Engine.Type))
+	_, _ = h.Write([]byte{'|', '['})
+	for i, arg := range svc.Spec.Engine.ExtraArgs {
+		if i > 0 {
+			_, _ = h.Write([]byte{' '})
+		}
+		_, _ = h.Write([]byte(arg))
+	}
+	_, _ = h.Write([]byte{']', '|'})
+	var numBuf [24]byte
+	_, _ = h.Write(strconv.AppendInt(numBuf[:0], int64(svc.Spec.Topology.TensorParallelSize), 10))
+	_, _ = h.Write([]byte{'|'})
+	_, _ = h.Write([]byte(svc.Spec.ModelRef.Name))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(svc.Spec.ModelRef.PVCName))
+
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
 	return hex.EncodeToString(sum[:4])
+}
+
+// ValidateInferenceService rejects unsafe paths, control characters, kubelet
+// substitution tokens in MultiNode shell arguments, and malformed utilization values.
+func ValidateInferenceService(svc *v1.InferenceService) error {
+	if svc.Spec.Engine.GPUMemoryUtilization != "" {
+		f, err := strconv.ParseFloat(strings.TrimSpace(svc.Spec.Engine.GPUMemoryUtilization), 64)
+		if err != nil || f <= 0 || f > 1 {
+			return fmt.Errorf("spec.engine.gpuMemoryUtilization %q must be a number in (0, 1]",
+				svc.Spec.Engine.GPUMemoryUtilization)
+		}
+	}
+	if svc.Spec.ModelRef.MountPath != "" {
+		if err := validateContainerMountPath(svc.Spec.ModelRef.MountPath); err != nil {
+			return fmt.Errorf("spec.modelRef.mountPath: %w", err)
+		}
+	}
+	if svc.Spec.ModelRef.SubPath != "" {
+		if err := validateVolumeSubPath(svc.Spec.ModelRef.SubPath); err != nil {
+			return fmt.Errorf("spec.modelRef.subPath: %w", err)
+		}
+	}
+	for i, vol := range svc.Spec.Volumes {
+		if err := validateContainerMountPath(vol.MountPath); err != nil {
+			return fmt.Errorf("spec.volumes[%d].mountPath: %w", i, err)
+		}
+		if vol.SubPath != "" {
+			if err := validateVolumeSubPath(vol.SubPath); err != nil {
+				return fmt.Errorf("spec.volumes[%d].subPath: %w", i, err)
+			}
+		}
+	}
+	for i, arg := range svc.Spec.Engine.ExtraArgs {
+		if strings.ContainsAny(arg, "\x00\r\n") || strings.Contains(arg, "$(") {
+			return fmt.Errorf("spec.engine.extraArgs[%d] contains forbidden control characters or $(...) substitution", i)
+		}
+	}
+	return nil
+}
+
+func validateVolumeSubPath(subPath string) error {
+	if strings.ContainsAny(subPath, "\x00\r\n") {
+		return fmt.Errorf("must not contain control characters")
+	}
+	if strings.HasPrefix(subPath, "/") {
+		return fmt.Errorf("must be a relative path, got %q", subPath)
+	}
+	for seg := range strings.SplitSeq(subPath, "/") {
+		if seg == ".." {
+			return fmt.Errorf("must not contain '..' traversal segments, got %q", subPath)
+		}
+	}
+	return nil
+}
+
+func validateContainerMountPath(mountPath string) error {
+	if strings.ContainsAny(mountPath, "\x00\r\n") {
+		return fmt.Errorf("must not contain control characters")
+	}
+	if !strings.HasPrefix(mountPath, "/") {
+		return fmt.Errorf("must be an absolute path, got %q", mountPath)
+	}
+	cleaned := path.Clean(mountPath)
+	switch cleaned {
+	case "/", "/etc", "/proc", "/sys", "/dev", "/var/run", "/var/run/secrets":
+		return fmt.Errorf("cannot mount over system path %q", mountPath)
+	}
+	if strings.HasPrefix(cleaned, "/var/run/secrets/") ||
+		strings.HasPrefix(cleaned, "/proc/") ||
+		strings.HasPrefix(cleaned, "/sys/") {
+		return fmt.Errorf("cannot mount under restricted system path %q", mountPath)
+	}
+	return nil
 }
 
 // EngineArgs renders the container CLI arguments for the selected inference engine as an
@@ -269,8 +359,15 @@ func effectiveEngineType(svc *v1.InferenceService) v1.EngineType {
 // Only $(VAR) is expanded by the kubelet in container command/args, from the container
 // env LWS injects. The script therefore references LWS_GROUP_SIZE as ${LWS_GROUP_SIZE}
 // and uses backticks for command substitution, so the only kubelet placeholder is the
-// one in rayWorkerScript.
-func rayLeaderScript(vllmArgs []string) string {
+// one in rayWorkerScript. All vllmArgs are shell-quoted to prevent command injection.
+func rayLeaderScript(vllmArgs []string) (string, error) {
+	quoted := make([]string, len(vllmArgs))
+	for i, arg := range vllmArgs {
+		if strings.ContainsAny(arg, "\x00\r\n") || strings.Contains(arg, "$(") {
+			return "", fmt.Errorf("unsafe characters in vLLM argument %d", i)
+		}
+		quoted[i] = shellQuote(arg)
+	}
 	return strings.Join([]string{
 		"ray start --head --port=" + rayPort,
 		"nodes=0",
@@ -282,23 +379,47 @@ func rayLeaderScript(vllmArgs []string) string {
 			"'/^Active:/{a=1;next} /^Pending:|^Recent failures:|^Resources/{a=0} " +
 			"a && /^ *[0-9]+ node_/{n++} END{print n+0}'`",
 		"done",
-		"exec vllm serve " + strings.Join(vllmArgs, " "),
-	}, "\n")
+		"exec vllm serve " + strings.Join(quoted, " "),
+	}, "\n"), nil
+}
+
+func isShellSafeChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == '+' || c == '-'
+}
+
+// shellQuote returns arg verbatim when it contains only shell-safe literal characters,
+// and otherwise wraps it in POSIX single quotes with internal single quotes escaped.
+func shellQuote(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	for i := 0; i < len(arg); i++ {
+		if !isShellSafeChar(arg[i]) {
+			return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+		}
+	}
+	return arg
 }
 
 // applyMultiNodeCommand wraps the vLLM entrypoint of a MultiNode group in its Ray
 // bootstrap script. Non-vLLM engines have no MultiNode protocol yet and keep their
 // single-node command line.
-func applyMultiNodeCommand(svc *v1.InferenceService, mn multiNodeRole, container *corev1.Container) {
+func applyMultiNodeCommand(svc *v1.InferenceService, mn multiNodeRole, container *corev1.Container) error {
 	if mn == "" || effectiveEngineType(svc) != v1.EngineVLLM {
-		return
+		return nil
 	}
 	container.Command = []string{"/bin/sh", "-c"}
 	if mn == multiNodeWorker {
 		container.Args = []string{rayWorkerScript}
-		return
+		return nil
 	}
-	container.Args = []string{rayLeaderScript(container.Args)}
+	script, err := rayLeaderScript(container.Args)
+	if err != nil {
+		return err
+	}
+	container.Args = []string{script}
+	return nil
 }
 
 // RenderDeployments compiles SingleNode (+ optional Canary) or Disaggregated Deployments.
@@ -357,8 +478,9 @@ func renderSingleDeployment(
 	mount ModelMountSpec,
 	forceRDMA bool,
 ) *appsv1.Deployment {
-	labels := WorkloadLabels(svc, role)
-	podTemplate := BuildWorkerPodTemplate(svc, role, tp, pp, res, mount, forceRDMA, "")
+	rev := RevisionHash(svc)
+	labels := workloadLabelsWithRevision(svc, role, rev)
+	podTemplate, _ := buildWorkerPodTemplate(svc, role, tp, pp, res, mount, forceRDMA, "", rev)
 	if role != roleServing {
 		podTemplate.Labels[v1.LabelRole] = role
 	}
@@ -416,12 +538,19 @@ func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) (*uns
 	// nothing, so the container is Ready as soon as it runs, and readiness of the
 	// whole group is summarised by LeaderWorkerSet.status.readyReplicas (in groups).
 	res := svc.Spec.Topology.ResourcesPerWorker
-	leaderTmpl := BuildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, multiNodeLeader)
+	rev := RevisionHash(svc)
+	leaderTmpl, err := buildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, multiNodeLeader, rev)
+	if err != nil {
+		return nil, err
+	}
 	leaderSpec, err := podTemplateToMap(leaderTmpl)
 	if err != nil {
 		return nil, fmt.Errorf("convert LeaderWorkerSet leader template: %w", err)
 	}
-	workerTmpl := BuildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, multiNodeWorker)
+	workerTmpl, err := buildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, multiNodeWorker, rev)
+	if err != nil {
+		return nil, err
+	}
 	for i := range workerTmpl.Spec.Containers {
 		workerTmpl.Spec.Containers[i].ReadinessProbe = nil
 		workerTmpl.Spec.Containers[i].StartupProbe = nil
@@ -436,7 +565,7 @@ func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) (*uns
 		"LeaderWorkerSet",
 		LeaderWorkerSetName(svc.Name),
 		svc.Namespace,
-		WorkloadLabels(svc, roleServing),
+		workloadLabelsWithRevision(svc, roleServing, rev),
 		map[string]any{
 			"replicas": replicas,
 			"leaderWorkerTemplate": map[string]any{
@@ -473,7 +602,21 @@ func BuildWorkerPodTemplate(
 	forceRDMA bool,
 	mn multiNodeRole,
 ) corev1.PodTemplateSpec {
-	labels := WorkloadLabels(svc, role)
+	tmpl, _ := buildWorkerPodTemplate(svc, role, tp, pp, res, mount, forceRDMA, mn, RevisionHash(svc))
+	return tmpl
+}
+
+func buildWorkerPodTemplate(
+	svc *v1.InferenceService,
+	role string,
+	tp, pp int32,
+	res v1.WorkerResources,
+	mount ModelMountSpec,
+	forceRDMA bool,
+	mn multiNodeRole,
+	rev string,
+) (corev1.PodTemplateSpec, error) {
+	labels := workloadLabelsWithRevision(svc, role, rev)
 	if role != roleServing {
 		labels[v1.LabelRole] = role
 	}
@@ -576,7 +719,16 @@ func BuildWorkerPodTemplate(
 		ports = append(ports, corev1.ContainerPort{Name: ep.Name, ContainerPort: ep.Port, Protocol: proto})
 	}
 
-	env := slices.Clone(svc.Spec.Engine.Env)
+	env := make([]corev1.EnvVar, 0, len(svc.Spec.Engine.Env)+2)
+	for _, ev := range svc.Spec.Engine.Env {
+		if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt && ev.Name == "VLLM_CACHE_SALT" {
+			continue
+		}
+		if svc.Spec.Topology.KVTransferBackend != "" && ev.Name == "INFERPILOT_KV_TRANSFER_BACKEND" {
+			continue
+		}
+		env = append(env, ev)
+	}
 	if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt {
 		salt := TenantCacheSalt(svc)
 		env = append(env, corev1.EnvVar{Name: "VLLM_CACHE_SALT", Value: salt})
@@ -599,12 +751,22 @@ func BuildWorkerPodTemplate(
 		VolumeMounts:   mounts,
 		ReadinessProbe: readiness,
 		StartupProbe:   startup,
+		SecurityContext: &corev1.SecurityContext{
+			AllowPrivilegeEscalation: new(false),
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		},
 	}
-	applyMultiNodeCommand(svc, mn, &engineContainer)
+	if err := applyMultiNodeCommand(svc, mn, &engineContainer); err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 	podSpec := corev1.PodSpec{
-		ImagePullSecrets: svc.Spec.Engine.ImagePullSecrets,
-		Containers:       []corev1.Container{engineContainer},
-		Volumes:          volumes,
+		AutomountServiceAccountToken: new(false),
+		ImagePullSecrets:             svc.Spec.Engine.ImagePullSecrets,
+		SecurityContext: &corev1.PodSecurityContext{
+			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
+		Containers: []corev1.Container{engineContainer},
+		Volumes:    volumes,
 	}
 	// RDMA mode decides the Pod networking (#80): only HostNetwork shares the
 	// host namespace. Multus attaches a secondary CNI and IB injects the
@@ -629,7 +791,7 @@ func BuildWorkerPodTemplate(
 			Annotations: annotations,
 		},
 		Spec: podSpec,
-	}
+	}, nil
 }
 
 // servesUserTraffic reports whether Pods of role are selected by the user-facing Service and
@@ -647,7 +809,11 @@ func servesUserTraffic(role string) bool {
 // labels. app.kubernetes.io/{name,component} let metering attribute Pods to the
 // InferenceService; selectors never use them, so they can change freely.
 func WorkloadLabels(svc *v1.InferenceService, role string) map[string]string {
-	out := map[string]string{}
+	return workloadLabelsWithRevision(svc, role, RevisionHash(svc))
+}
+
+func workloadLabelsWithRevision(svc *v1.InferenceService, role, rev string) map[string]string {
+	out := make(map[string]string, 8+len(svc.Labels))
 	for k, v := range svc.Labels {
 		if strings.HasPrefix(k, "workspace.scclabs.dev/") || strings.HasPrefix(k, "kueue.x-k8s.io/") {
 			out[k] = v
@@ -661,14 +827,12 @@ func WorkloadLabels(svc *v1.InferenceService, role string) map[string]string {
 	if svc.Spec.QueueName != "" {
 		out[v1.LabelQueueName] = svc.Spec.QueueName
 	}
-	maps.Copy(out, map[string]string{
-		v1.LabelManagedBy:    v1.ManagedBy,
-		v1.LabelAppName:      svc.Name,
-		v1.LabelAppComponent: role,
-		v1.LabelService:      svc.Name,
-		v1.LabelRole:         role,
-		v1.LabelRevision:     RevisionHash(svc),
-	})
+	out[v1.LabelManagedBy] = v1.ManagedBy
+	out[v1.LabelAppName] = svc.Name
+	out[v1.LabelAppComponent] = role
+	out[v1.LabelService] = svc.Name
+	out[v1.LabelRole] = role
+	out[v1.LabelRevision] = rev
 	return out
 }
 
@@ -698,10 +862,17 @@ func propagatedAnnotations(svc *v1.InferenceService) map[string]string {
 }
 
 func parseQty(raw, fallback string) resource.Quantity {
-	if strings.TrimSpace(raw) == "" {
-		raw = fallback
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		s = fallback
 	}
-	q, err := resource.ParseQuantity(raw)
+	switch s {
+	case "8":
+		return defaultCPUQty.DeepCopy()
+	case "32Gi":
+		return defaultMemQty.DeepCopy()
+	}
+	q, err := resource.ParseQuantity(s)
 	if err != nil {
 		return resource.MustParse(fallback)
 	}

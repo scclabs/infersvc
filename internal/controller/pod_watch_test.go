@@ -17,9 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"reflect"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -101,22 +104,47 @@ var _ = Describe("Pod watch filtering (issue #70)", func() {
 	})
 
 	Describe("cache configuration", func() {
-		It("limits the Pod informer to Pods carrying the managed-by label", func() {
-			var configured client.Object
-			var podConfig cache.ByObject
-			for obj, cfg := range CacheOptions().ByObject {
-				configured, podConfig = obj, cfg
+		It("limits managed workload informers by managed-by label and strips heavy fields", func() {
+			opts := CacheOptions()
+			Expect(opts.DefaultTransform).NotTo(BeNil())
+
+			findByType := func(target client.Object) (cache.ByObject, bool) {
+				wantType := reflect.TypeOf(target)
+				for obj, cfg := range opts.ByObject {
+					if reflect.TypeOf(obj) == wantType {
+						return cfg, true
+					}
+				}
+				return cache.ByObject{}, false
 			}
-			Expect(configured).To(BeAssignableToTypeOf(&corev1.Pod{}),
-				"the Pod informer must be configured")
-			Expect(podConfig.Label).NotTo(BeNil())
-			Expect(podConfig.Label.Matches(labels.Set{v1.LabelManagedBy: v1.ManagedBy})).To(BeTrue())
-			Expect(podConfig.Label.Matches(labels.Set{})).To(BeFalse())
-			Expect(podConfig.Label.Matches(labels.Set{"app": "other"})).To(BeFalse())
+
+			for _, key := range []client.Object{&corev1.Pod{}, &appsv1.Deployment{}, &corev1.Service{}, &corev1.ConfigMap{}} {
+				matched, found := findByType(key)
+				Expect(found).To(BeTrue(), "expected ByObject entry for %T", key)
+				Expect(matched.Label).NotTo(BeNil())
+				Expect(matched.Label.Matches(labels.Set{v1.LabelManagedBy: v1.ManagedBy})).To(BeTrue())
+				Expect(matched.Label.Matches(labels.Set{})).To(BeFalse())
+				Expect(matched.Label.Matches(labels.Set{"app": "other"})).To(BeFalse())
+				Expect(matched.Transform).NotTo(BeNil())
+			}
+
+			// Heavy Pod Spec and ContainerStatuses are stripped while Phase and Labels stay.
+			podCfg, ok := findByType(&corev1.Pod{})
+			Expect(ok).To(BeTrue())
+			pod := makeHeavyPod(1)
+			out, err := podCfg.Transform(pod)
+			Expect(err).NotTo(HaveOccurred())
+			stripped := out.(*corev1.Pod)
+			Expect(stripped.Spec.Containers).To(BeEmpty())
+			Expect(stripped.ManagedFields).To(BeEmpty())
+			Expect(stripped.Status.Phase).To(Equal(corev1.PodRunning))
+			Expect(stripped.Status.ContainerStatuses).To(BeEmpty())
+			Expect(stripped.Labels).To(HaveKeyWithValue(v1.LabelService, "svc-1"))
 		})
 
-		It("leaves other objects unfiltered", func() {
-			Expect(CacheOptions().ByObject).To(HaveLen(1), "only Pods are filtered")
+		It("leaves CRD objects unfiltered by label selector", func() {
+			opts := CacheOptions()
+			Expect(opts.ByObject).To(HaveLen(4), "only Pod, Deployment, Service, ConfigMap are label-filtered")
 		})
 	})
 })

@@ -18,13 +18,26 @@ package controller
 
 import (
 	"context"
+	"maps"
+	"strings"
+	"sync"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
 const (
@@ -38,6 +51,20 @@ const (
 	// the user fixes the reference or installs ModelHub.
 	modelSourceUnavailableReason = "ModelSourceUnavailable"
 )
+
+func directReader(apiReader client.Reader, c client.Client) client.Reader {
+	if apiReader != nil {
+		return apiReader
+	}
+	return c
+}
+
+func controllerOptions(maxConcurrent int) ctrlcontroller.Options {
+	if maxConcurrent <= 0 {
+		return ctrlcontroller.Options{}
+	}
+	return ctrlcontroller.Options{MaxConcurrentReconciles: maxConcurrent}
+}
 
 func serverSideApply(ctx context.Context, c client.Client, obj client.Object) error {
 	m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
@@ -55,6 +82,36 @@ func serverSideApply(ctx context.Context, c client.Client, obj client.Object) er
 	unstructured.RemoveNestedField(u.Object, "status")
 	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
 		client.FieldOwner(fieldOwner), client.ForceOwnership)
+}
+
+func applyOwnedTyped(ctx context.Context, c client.Client, scheme *runtime.Scheme, owner, obj client.Object) error {
+	if err := controllerutil.SetControllerReference(owner, obj, scheme); err != nil {
+		return err
+	}
+	return serverSideApply(ctx, c, obj)
+}
+
+// applyConfigMapIfChanged skips server-side apply when the cached ConfigMap
+// already has matching Data, Labels, and controller OwnerReference.
+func applyConfigMapIfChanged(
+	ctx context.Context,
+	c client.Client,
+	scheme *runtime.Scheme,
+	owner client.Object,
+	cm *corev1.ConfigMap,
+) error {
+	var existing corev1.ConfigMap
+	err := c.Get(ctx, client.ObjectKeyFromObject(cm), &existing)
+	if err == nil &&
+		metav1.IsControlledBy(&existing, owner) &&
+		maps.Equal(existing.Data, cm.Data) &&
+		maps.Equal(existing.Labels, cm.Labels) {
+		return nil
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return applyOwnedTyped(ctx, c, scheme, owner, cm)
 }
 
 func serverSideApplyOwned(
@@ -108,4 +165,141 @@ func inferencePoolApplyResult(applyErr error) (bool, error) {
 
 func isCRDNotInstalled(err error) bool {
 	return meta.IsNoMatchError(err) || apierrors.IsNotFound(err)
+}
+
+// isFieldSelectorUnsupported reports whether a direct uncached API server client
+// rejected a custom cache field index selector.
+func isFieldSelectorUnsupported(err error) bool {
+	return err != nil && apierrors.IsBadRequest(err) && strings.Contains(err.Error(), "field label not supported")
+}
+
+type indexKey struct {
+	cache cache.Cache
+	field string
+}
+
+var (
+	registeredIndexesMu sync.Mutex
+	registeredIndexes   = map[indexKey]bool{}
+)
+
+// ensureFieldIndex registers a field indexer once per manager cache so multiple
+// controllers sharing a manager can both ensure the same lookup index.
+func ensureFieldIndex(mgr ctrl.Manager, obj client.Object, field string, extract client.IndexerFunc) error {
+	c := mgr.GetCache()
+	key := indexKey{cache: c, field: field}
+	registeredIndexesMu.Lock()
+	defer registeredIndexesMu.Unlock()
+	if registeredIndexes[key] {
+		return nil
+	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), obj, field, extract); err != nil {
+		if !strings.Contains(err.Error(), "already exists") {
+			return err
+		}
+	}
+	registeredIndexes[key] = true
+	return nil
+}
+
+// specOrMetaChangedPredicate triggers reconciliation on Create, Delete, Spec
+// Generation changes, Label changes, or Annotation changes, suppressing status-only
+// update storms.
+func specOrMetaChangedPredicate() predicate.Predicate {
+	return predicate.Or(
+		predicate.GenerationChangedPredicate{},
+		predicate.LabelChangedPredicate{},
+		predicate.AnnotationChangedPredicate{},
+	)
+}
+
+// deploymentChangedPredicate wakes InferenceService only when an owned Deployment
+// is created, deleted, changes generation, or changes ReadyReplicas.
+func deploymentChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+				return true
+			}
+			oldDep, ok1 := e.ObjectOld.(*appsv1.Deployment)
+			newDep, ok2 := e.ObjectNew.(*appsv1.Deployment)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return oldDep.Status.ReadyReplicas != newDep.Status.ReadyReplicas
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// lwsChangedPredicate wakes InferenceService when an owned LeaderWorkerSet
+// changes generation or status.readyReplicas.
+func lwsChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+				return true
+			}
+			oldU, ok1 := e.ObjectOld.(*unstructured.Unstructured)
+			newU, ok2 := e.ObjectNew.(*unstructured.Unstructured)
+			if !ok1 || !ok2 {
+				return true
+			}
+			oldReady, _, _ := unstructured.NestedInt64(oldU.Object, "status", "readyReplicas")
+			newReady, _, _ := unstructured.NestedInt64(newU.Object, "status", "readyReplicas")
+			return oldReady != newReady
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// loRABindingChangedPredicate wakes InferenceService when a LoRABinding changes
+// generation or transitions into/out of Active phase.
+func loRABindingChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+				return true
+			}
+			oldB, ok1 := e.ObjectOld.(*v1.LoRABinding)
+			newB, ok2 := e.ObjectNew.(*v1.LoRABinding)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return (oldB.Status.Phase == v1.LoRAPhaseActive) != (newB.Status.Phase == v1.LoRAPhaseActive)
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// baseServiceForLoRAPredicate wakes LoRABindingReconciler only when the target
+// InferenceService changes generation, annotations (cross-namespace policy), or
+// LoRA-relevant status fields (ReadyReplicas, ActiveModelDigest).
+func baseServiceForLoRAPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+				return true
+			}
+			if !maps.Equal(e.ObjectNew.GetAnnotations(), e.ObjectOld.GetAnnotations()) {
+				return true
+			}
+			oldSvc, ok1 := e.ObjectOld.(*v1.InferenceService)
+			newSvc, ok2 := e.ObjectNew.(*v1.InferenceService)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return oldSvc.Status.ReadyReplicas != newSvc.Status.ReadyReplicas ||
+				oldSvc.Status.ActiveModelDigest != newSvc.Status.ActiveModelDigest
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }
