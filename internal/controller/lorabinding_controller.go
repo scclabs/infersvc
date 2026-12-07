@@ -95,6 +95,13 @@ func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	targetNS := defaultNamespace(binding.Spec.TargetBaseServiceRef.Namespace, binding.Namespace)
 	targetKey := types.NamespacedName{Namespace: targetNS, Name: binding.Spec.TargetBaseServiceRef.Name}
+	if prevVal, ok := r.targetCache.Load(req.NamespacedName); ok {
+		if prevKey, ok := prevVal.(types.NamespacedName); ok && prevKey != targetKey {
+			if err := r.resyncBaseByKey(ctx, prevKey); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
 	r.targetCache.Store(req.NamespacedName, targetKey)
 
 	if !binding.DeletionTimestamp.IsZero() {
@@ -109,6 +116,9 @@ func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	var baseSvc v1.InferenceService
 	if err := r.Get(ctx, targetKey, &baseSvc); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
 		if targetNS != binding.Namespace {
 			allowed, authErr := checkReferenceGrants(ctx, r.reader(), binding.Namespace, v1.GroupVersion.Group,
 				"LoRABinding", v1.GroupVersion.Group, "InferenceService", targetNS, binding.Spec.TargetBaseServiceRef.Name)
@@ -125,11 +135,7 @@ func (r *LoRABindingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if err := r.failBinding(ctx, &binding, origStatus, nil, "TargetNotFound", msg); err != nil {
 			return ctrl.Result{}, err
 		}
-		var res ctrl.Result
-		if apierrors.IsNotFound(err) {
-			res.RequeueAfter = loRABindingConditionalRequeue
-		}
-		return res, nil
+		return ctrl.Result{RequeueAfter: loRABindingConditionalRequeue}, nil
 	}
 
 	if targetNS != binding.Namespace {
@@ -342,24 +348,27 @@ func checkAdapterRank(art *unstructured.Unstructured, baseSvc *v1.InferenceServi
 	return nil
 }
 
+func (r *LoRABindingReconciler) resyncBaseByKey(ctx context.Context, targetKey types.NamespacedName) error {
+	unlock := r.lockBase(targetKey)
+	defer unlock()
+	var baseSvc v1.InferenceService
+	err := r.Get(ctx, targetKey, &baseSvc)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if baseSvc.Spec.PoolMode == v1.PoolModeSharedMultiLoRA &&
+		baseSvc.Spec.MultiLoRA != nil && baseSvc.Spec.MultiLoRA.Enabled {
+		return r.syncLoRAConfigMap(ctx, &baseSvc, nil)
+	}
+	return nil
+}
+
 func (r *LoRABindingReconciler) resyncRemovedBinding(ctx context.Context, bindingKey types.NamespacedName) error {
 	if val, ok := r.targetCache.LoadAndDelete(bindingKey); ok {
-		targetKey := val.(types.NamespacedName)
-		unlock := r.lockBase(targetKey)
-		defer unlock()
-		var baseSvc v1.InferenceService
-		err := r.Get(ctx, targetKey, &baseSvc)
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if baseSvc.Spec.PoolMode == v1.PoolModeSharedMultiLoRA &&
-			baseSvc.Spec.MultiLoRA != nil && baseSvc.Spec.MultiLoRA.Enabled {
-			return r.syncLoRAConfigMap(ctx, &baseSvc, nil)
-		}
-		return nil
+		return r.resyncBaseByKey(ctx, val.(types.NamespacedName))
 	}
 	return r.resyncAllBases(ctx)
 }

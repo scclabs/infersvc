@@ -96,7 +96,7 @@ func billingTotalsOf(dropped []v1.BillingSegment) v1.BillingTotals {
 		if seg.EndTime == nil {
 			continue
 		}
-		seconds := int64(seg.EndTime.Sub(seg.StartTime.Time) / time.Second)
+		seconds := max(int64(seg.EndTime.Sub(seg.StartTime.Time)/time.Second), 0)
 		totals.ReplicaSeconds += seconds * int64(seg.ReplicaCount)
 	}
 	return totals

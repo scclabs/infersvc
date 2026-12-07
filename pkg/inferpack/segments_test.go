@@ -156,3 +156,16 @@ func TestTrimSegmentsNeverDropsOpenSegment(t *testing.T) {
 		t.Errorf("ReplicaSeconds = %d, want %d", totals.ReplicaSeconds, want)
 	}
 }
+
+func TestBillingTotalsClampsNegativeClockSkew(t *testing.T) {
+	start := metav1.NewTime(segmentsBase.Add(time.Hour))
+	end := metav1.NewTime(segmentsBase) // end before start (clock skew)
+	totals := billingTotalsOf([]v1.BillingSegment{{
+		StartTime:    start,
+		EndTime:      &end,
+		ReplicaCount: 4,
+	}})
+	if totals.ReplicaSeconds != 0 {
+		t.Fatalf("expected negative duration clamped to 0, got %d", totals.ReplicaSeconds)
+	}
+}
