@@ -35,3 +35,5 @@ make helm-lint helm-template
 
 - 多架构镜像：`ghcr.io/scclabs/infersvc:<version>`（`linux/amd64`、`linux/arm64`）与 `:latest`
 - OCI Helm Chart：`oci://ghcr.io/scclabs/charts/infersvc:<version>`
+
+推送 tag 时还会创建对应的 GitHub Release：变更说明按 PR 自动生成（与上一个 tag 比较），并附上 `dist/infersvc-<version>.tgz`。Release 只在 tag 触发时创建；在 `main` 上手动触发只发布镜像与 Chart，不生成 Release。已有同名 Release 时该步骤跳过，不覆盖手工补充的内容。
