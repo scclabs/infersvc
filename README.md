@@ -22,17 +22,17 @@
 
 ## 快速开始
 
-使用 Helm 安装 `infersvc`（要求 Kubernetes 1.28+、Gateway API 与 Inference Extension；当前 Chart 版本 `0.3.2`）：
+使用 Helm 安装 `infersvc`（要求 Kubernetes 1.28+、Gateway API 与 Inference Extension；当前 Chart 版本 `0.3.3`）：
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --version 0.3.2 \
+  --version 0.3.3 \
   --namespace infersvc-system --create-namespace
 ```
 
 如需启用 `LoRABinding` ValidatingWebhook（需已安装 `cert-manager`），追加 `--set webhook.enabled=true`。
 
-验证安装并创建推理服务样例（详见 [`config/samples/`](config/samples/)）：
+从安装到调用模型的完整演练见 [`docs/quickstart.md`](docs/quickstart.md)。验证安装并可创建推理服务样例（详见 [`config/samples/`](config/samples/)）：
 
 ```bash
 kubectl -n infersvc-system get deploy,pod
@@ -51,6 +51,7 @@ make manifests generate fmt vet && make test && make lint && make helm-lint
 
 | 文档 | 内容 |
 | --- | --- |
+| [`docs/quickstart.md`](docs/quickstart.md) | 从安装到调用模型的快速入门（集群管理员与用户通用） |
 | [`docs/architecture.md`](docs/architecture.md) | 控制器架构、拓扑编译（MultiNode Ray / Disaggregated）、ModelHub、InstanceType、EPP 与计费段落 |
 | [`docs/crd.md`](docs/crd.md) | 5 个 CRD YAML 示例、关键 `status` 字段、`LoRABindingValidator` Webhook 与伴生资源代管 |
 | [`docs/deployment.md`](docs/deployment.md) | 前置条件、Helm 安装与升级、Chart/Manager 参数与本地开发部署 |
