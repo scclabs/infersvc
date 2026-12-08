@@ -19,7 +19,7 @@ Chart 位于 [`charts/infersvc/`](../charts/infersvc/)，发布到 `oci://ghcr.i
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --version 0.3.2 \
+  --version 0.3.3 \
   --namespace infersvc-system --create-namespace
 ```
 
@@ -27,7 +27,7 @@ helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --version 0.3.2 \
+  --version 0.3.3 \
   --namespace infersvc-system --create-namespace \
   --set webhook.enabled=true
 ```

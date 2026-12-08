@@ -5,8 +5,8 @@ home: https://github.com/scclabs/infersvc
 sources:
   - https://github.com/scclabs/infersvc
 type: application
-version: 0.3.2
-appVersion: "0.3.2"
+version: 0.3.3
+appVersion: "0.3.3"
 keywords:
   - kubernetes
   - operator
