@@ -22,11 +22,10 @@
 
 ## 快速开始
 
-使用 Helm 安装 `infersvc`（要求 Kubernetes 1.28+、Gateway API 与 Inference Extension；当前 Chart 版本 `0.3.3`）：
+使用 Helm 安装 `infersvc`（要求 Kubernetes 1.28+、Gateway API 与 Inference Extension）：
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --version 0.3.3 \
   --namespace infersvc-system --create-namespace
 ```
 

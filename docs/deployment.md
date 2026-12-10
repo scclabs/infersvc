@@ -19,15 +19,13 @@ Chart 位于 [`charts/infersvc/`](../charts/infersvc/)，发布到 `oci://ghcr.i
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --version 0.3.3 \
   --namespace infersvc-system --create-namespace
 ```
 
-如需启用 `LoRABinding` 准入校验 Webhook（需集群已安装 `cert-manager`）：
+如需启用准入校验 Webhook（需集群已安装 `cert-manager`）：
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --version 0.3.3 \
   --namespace infersvc-system --create-namespace \
   --set webhook.enabled=true
 ```

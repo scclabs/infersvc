@@ -133,7 +133,7 @@
 
 - **现状与痛点**：
   - `pkg/inferpack/autoscaling.go` 硬编码了 `serverAddress: "http://prometheus-operated.monitoring.svc:9090"`，在不同监控栈（VictoriaMetrics、Thanos、自定义 namespace）中直接失效；
-  - `ScaleUpKVCacheThresholdPercent` 的 PromQL 写死为 `vllm:gpu_cache_usage_perc`，未适配 vLLM >= 0.9.2 的 `vllm:kv_cache_usage_perc` 及 SGLang 指标；
+  - `ScaleUpKVCacheThresholdPercent` 的 PromQL 写死为 `vllm:gpu_cache_usage_perc`，未适配新版 vLLM 的 `vllm:kv_cache_usage_perc` 及 SGLang 指标；
   - `CronSchedules` 仅在 Reconcile 时求值，到达 `StartHourUTC` / `EndHourUTC` 边界时若 CR 无变更，控制器不会主动触发重调谐更新 `ScaledObject`。
 - **目标设计**：
   - 在 Manager 启动参数（`--prometheus-address`）与 Helm `values.yaml` 中配置集群默认 Prometheus 地址，同时允许在 `AutoscalingSpec.PrometheusAddress` 覆盖；

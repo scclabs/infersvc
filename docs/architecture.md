@@ -62,7 +62,7 @@ TokenRateLimitPolicy ──► TokenRateLimitPolicyReconciler ──► 策略 C
 
 仅 vLLM 实现该模式；SGLang 与 Triton 的 `MultiNode` 仍按单机参数渲染，等待各自的多机协议接入。
 
-**镜像要求**：`MultiNode` 使用 Ray，引擎镜像必须自带 `ray` 命令。官方 `vllm/vllm-openai` 镜像自带 Ray（v0.9.2 内为 Ray 2.47.1）；[`config/samples/`](../config/samples/) 的多机样例使用 `vllm/vllm-openai:v0.9.2`。组内节点通过 headless Service 的 Pod DNS（`LWS_LEADER_ADDRESS`）在 `6379` 端口互联。
+**镜像要求**：`MultiNode` 使用 Ray，引擎镜像必须自带 `ray` 命令（官方 `vllm/vllm-openai` 镜像内置 Ray）。组内节点通过 headless Service 的 Pod DNS（`LWS_LEADER_ADDRESS`）在 `6379` 端口互联。
 
 ## ModelHub 与直接 PVC 挂载
 
@@ -72,7 +72,7 @@ TokenRateLimitPolicy ──► TokenRateLimitPolicyReconciler ──► 策略 C
 
 ## InstanceType 机型引用
 
-`spec.instanceTypeRef` 读取 `workspace.scclabs.dev/v1alpha1` 的集群级 `InstanceType`，**仅在内存中展开**（不回写用户 `spec`），并记录在 `status.instanceType`。解析按 workspace 0.14.2 的 schema（`spec.cpu` 为 int-or-string、`spec.gpuModel`、`spec.rdma` 对象、`spec.tolerations` 列表）进行：
+`spec.instanceTypeRef` 读取 `workspace.scclabs.dev/v1alpha1` 的集群级 `InstanceType`，**仅在内存中展开**（不回写用户 `spec`），并记录在 `status.instanceType`。解析按标准 `InstanceType` schema（`spec.cpu` 为 int-or-string、`spec.gpuModel`、`spec.rdma` 对象、`spec.tolerations` 列表）进行：
 
 - 填充 `topology.resourcesPerWorker`（以及未显式声明资源的 `prefillPool` / `decodePool`）：`cpu` 接受整数或 Quantity 字符串并**原样继承**（`"64"` → `"64"`，`"2250m"` 保持原样），`memory`、`gpu`、`gpuModel` 随之继承；
 - `spec.rdma` 为对象时视为启用；`rdma.resources["rdma/hca"]` 声明了数量则按其值填 `rdmaHCA`，未声明时按 1 补齐（已显式设置 `rdmaHCA` 的 worker 不被覆盖）；
@@ -87,11 +87,11 @@ TokenRateLimitPolicy ──► TokenRateLimitPolicyReconciler ──► 策略 C
 每个非停止的 `InferenceService` 渲染：
 - 流量标签 `infer.scclabs.dev/serving: "true"`（由 `serving`、`prefill`、`decode` Pod 携带，`canary` 与 `epp` 不携带）；
 - ClusterIP `Service` 与 `InferencePool`（`inference.networking.k8s.io/v1`，名称 `ipool-<name>`）；
-- Endpoint Picker（`EPP`）`Deployment`、`Service`（gRPC `:9002` / 健康检查 `:9003`）、只读 `Role` 与 `RoleBinding`，默认镜像 `registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0`（可通过 `routingAndCache.eppImage` 覆盖）。
+- Endpoint Picker（`EPP`）`Deployment`、`Service`（gRPC `:9002` / 健康检查 `:9003`）、只读 `Role` 与 `RoleBinding`（默认镜像由 `pkg/inferpack.DefaultEPPImage` 定义，可通过 `routingAndCache.eppImage` 覆盖）。
 
 ## EPP 指标映射与引擎版本兼容性
 
-EPP v1.5.0 的 vLLM 默认指标映射包含 `vllm:num_requests_waiting`、`vllm:num_requests_running`、`vllm:kv_cache_usage_perc`、`vllm:lora_requests_info` 与 `vllm:cache_config_info`。其中 `vllm:kv_cache_usage_perc` 自 **vLLM v0.9.2** 起才提供；更早的引擎（如 v0.8.5、v0.9.0）只暴露 `vllm:gpu_cache_usage_perc`，EPP 会在每个抓取周期记录：
+EPP 默认的 vLLM 指标映射包含 `vllm:num_requests_waiting`、`vllm:num_requests_running`、`vllm:kv_cache_usage_perc`、`vllm:lora_requests_info` 与 `vllm:cache_config_info`。较早期的 vLLM 镜像只暴露 `vllm:gpu_cache_usage_perc`，不包含 `vllm:kv_cache_usage_perc`，EPP 会在每个抓取周期记录：
 
 ```text
 "msg":"extract failed","endpoint":"<pod-ip>","extractor":"core-metrics-extractor","error":"metric family \"vllm:kv_cache_usage_perc\" not found"
@@ -102,12 +102,7 @@ EPP v1.5.0 的 vLLM 默认指标映射包含 `vllm:num_requests_waiting`、`vllm
 - **KV cache 利用率取不到**：依赖该指标的调度信号（如缓存感知打分）缺失，只能按其余信号决策；
 - **日志噪声**：每个抓取周期都会产生 `extract failed`，容易掩盖真正的问题。
 
-因此样例（[`config/samples/`](../config/samples/)）统一使用 `vllm/vllm-openai:v0.9.2`。Docker Hub 的 `vllm/vllm-openai` 仓库不使用 `-cudaXX.Y` 后缀（CUDA 运行时随镜像内置），升级时按上游实际存在的 tag 填写即可。若必须使用旧引擎，需要自行把 EPP 映射改为 `vllm:gpu_cache_usage_perc`（例如通过 `routingAndCache.eppImage` 指定带自定义配置的 EPP 镜像）；算子不会根据 `engine.image` 自动切换映射。
-
-| 引擎版本 | 暴露的缓存指标 | EPP v1.5.0 默认映射 |
-| --- | --- | --- |
-| < v0.9.2 | `vllm:gpu_cache_usage_perc` | `kv_cache_usage_perc` 缺失，持续 `extract failed` |
-| >= v0.9.2 | `vllm:gpu_cache_usage_perc` 与 `vllm:kv_cache_usage_perc` | 正常提取 |
+因此建议使用支持 `vllm:kv_cache_usage_perc` 指标的较新 `vllm/vllm-openai` 镜像。Docker Hub 的 `vllm/vllm-openai` 仓库不使用 `-cudaXX.Y` 后缀（CUDA 运行时随镜像内置），升级时按上游实际存在的 tag 填写即可。若必须使用旧引擎，需要自行把 EPP 映射改为 `vllm:gpu_cache_usage_perc`（例如通过 `routingAndCache.eppImage` 指定带自定义配置的 EPP 镜像）；算子不会根据 `engine.image` 自动切换映射。
 
 ## 计费段落
 
