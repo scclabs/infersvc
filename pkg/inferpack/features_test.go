@@ -330,9 +330,17 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	if len(podSpec.InitContainers) != 1 || podSpec.InitContainers[0].Name != "model-fetcher" {
 		t.Fatalf("expected model-fetcher initContainer, got %+v", podSpec.InitContainers)
 	}
-	if len(podSpec.InitContainers[0].EnvFrom) != 1 ||
-		podSpec.InitContainers[0].EnvFrom[0].SecretRef.Name != "s3-creds" {
-		t.Errorf("expected s3-creds secret envFrom, got %+v", podSpec.InitContainers[0].EnvFrom)
+	hasCredMount := false
+	for _, vm := range podSpec.InitContainers[0].VolumeMounts {
+		if vm.Name == DefaultCredentialsVolumeName && vm.MountPath == DefaultCredentialsMountPath && vm.ReadOnly {
+			hasCredMount = true
+		}
+	}
+	if !hasCredMount {
+		t.Errorf("expected read-only credentials volume mount on model-fetcher, got %+v", podSpec.InitContainers[0].VolumeMounts)
+	}
+	if len(podSpec.InitContainers[0].EnvFrom) != 0 {
+		t.Errorf("credentials must not be exposed via EnvFrom, got %+v", podSpec.InitContainers[0].EnvFrom)
 	}
 	hasSpotTol := false
 	for _, tol := range podSpec.Tolerations {

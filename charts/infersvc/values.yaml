@@ -18,6 +18,50 @@ crds:
 # issues the serving certificate and injects the webhook CA bundle.
 webhook:
   enabled: false
+  failurePolicy: Fail
+
+# Endpoint Picker (EPP) deployment mode: Dedicated (per-service) or Shared (cluster-wide HA).
+epp:
+  defaultMode: Dedicated
+  shared:
+    enabled: false
+    replicas: 2
+    image: registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0
+    serviceName: infersvc-shared-epp
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+
+# Horizontal sharding for 10,000+ InferenceService scale.
+sharding:
+  shardID: 0
+  totalShards: 1
+
+# Optional external platform integrations (disable to remove unnecessary RBAC).
+integrations:
+  modelhub:
+    enabled: true
+  workspace:
+    enabled: true
+  keda:
+    enabled: true
+  lws:
+    enabled: true
+  gateway:
+    enabled: true
+
+# Security allowlists enforced by validating webhooks.
+security:
+  allowedFetcherImagePrefixes: []
+  allowedEPPImagePrefixes: []
+  allowedPrometheusHosts: []
+
+# Skip direct APIServer Get for pre-#73 same-named LeaderWorkerSet cleanup.
+disableLegacyLWSCleanup: true
 
 # Default Prometheus address used by KEDA ScaledObject triggers when not overridden per CR.
 prometheusAddress: "http://prometheus-operated.monitoring.svc:9090"

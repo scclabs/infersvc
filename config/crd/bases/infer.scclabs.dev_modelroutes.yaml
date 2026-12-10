@@ -118,6 +118,13 @@ spec:
                     minimum: 0
                     type: integer
                 type: object
+              fallbackBackendKind:
+                description: FallbackBackendKind selects whether fallbackServiceRef
+                  targets InferencePool (default) or Service.
+                enum:
+                - InferencePool
+                - Service
+                type: string
               fallbackServiceRef:
                 description: ObjectRef identifies a namespaced Kubernetes object.
                 properties:

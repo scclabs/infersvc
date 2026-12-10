@@ -1,0 +1,110 @@
+{{- if .Values.epp.shared.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.epp.shared.serviceName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+    app.kubernetes.io/component: shared-epp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-shared-epp" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["inference.networking.k8s.io"]
+    resources: ["inferencepools"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["inference.networking.x-k8s.io"]
+    resources: ["inferenceobjectives", "inferencemodelrewrites"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "%s-shared-epp" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "%s-shared-epp" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.epp.shared.serviceName }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.epp.shared.serviceName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+    app.kubernetes.io/component: shared-epp
+spec:
+  replicas: {{ .Values.epp.shared.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "infersvc.name" . }}
+      app.kubernetes.io/component: shared-epp
+  template:
+    metadata:
+      labels:
+        {{- include "infersvc.labels" . | nindent 8 }}
+        app.kubernetes.io/component: shared-epp
+    spec:
+      serviceAccountName: {{ .Values.epp.shared.serviceName }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: epp
+          image: {{ .Values.epp.shared.image }}
+          args:
+            - --endpoint-selector=infer.scclabs.dev/serving=true
+            - --grpc-port=9002
+            - --grpc-health-port=9003
+            - --metrics-endpoint-auth=false
+            - --tracing=false
+          ports:
+            - name: grpc
+              containerPort: 9002
+              protocol: TCP
+            - name: grpc-health
+              containerPort: 9003
+              protocol: TCP
+          resources:
+            {{- toYaml .Values.epp.shared.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.epp.shared.serviceName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+    app.kubernetes.io/component: shared-epp
+spec:
+  selector:
+    app.kubernetes.io/name: {{ include "infersvc.name" . }}
+    app.kubernetes.io/component: shared-epp
+  ports:
+    - name: grpc
+      port: 9002
+      targetPort: grpc
+      protocol: TCP
+{{- end }}

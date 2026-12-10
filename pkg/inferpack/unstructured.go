@@ -28,6 +28,7 @@ const (
 	fieldSpec      = "spec"
 	fieldType      = "type"
 	portNameHTTP   = "http"
+	portNameGRPC   = "grpc"
 )
 
 func newNamespacedUnstructured(

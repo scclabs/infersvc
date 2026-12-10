@@ -780,12 +780,36 @@ spec:
                     description: EPPImage optionally overrides the Endpoint Picker
                       deployment image.
                     type: string
+                  eppMode:
+                    description: |-
+                      EPPMode selects Dedicated (per-service EPP Deployment), Shared (cluster shared EPP),
+                      or Disabled (no EPP/InferencePool). When omitted, inherits manager default.
+                    enum:
+                    - Dedicated
+                    - Shared
+                    - Disabled
+                    type: string
                   kvCacheRoutingMode:
                     default: Heuristic
                     enum:
                     - Heuristic
                     - PreciseEvents
                     type: string
+                  sharedEPPServiceRef:
+                    description: SharedEPPServiceRef optionally overrides the shared
+                      EPP Service when eppMode is Shared.
+                    properties:
+                      name:
+                        description: Name of the target resource.
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: Namespace defaults to the referencing resource's
+                          namespace when omitted.
+                        type: string
+                    required:
+                    - name
+                    type: object
                   targetTPOTMilliseconds:
                     format: int32
                     type: integer

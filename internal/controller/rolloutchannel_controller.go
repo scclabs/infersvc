@@ -81,8 +81,16 @@ func (r *RolloutChannelReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	trainNS := defaultNamespace(ch.Spec.TrainTaskRef.Namespace, ch.Namespace)
 	if trainNS != ch.Namespace {
+		trainGroup := ch.Spec.TrainTaskAPIGroup
+		if trainGroup == "" {
+			trainGroup = trainJobAPIGroup
+		}
+		trainKind := ch.Spec.TrainTaskKind
+		if trainKind == "" {
+			trainKind = "TrainTask"
+		}
 		allowed, err := checkReferenceGrants(ctx, r.reader(), ch.Namespace, v1.GroupVersion.Group,
-			"RolloutChannel", trainJobAPIGroup, "TrainTask", trainNS, ch.Spec.TrainTaskRef.Name)
+			"RolloutChannel", trainGroup, trainKind, trainNS, ch.Spec.TrainTaskRef.Name)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -139,42 +147,10 @@ func (r *RolloutChannelReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	if ch.Spec.TargetPolicyVersion != "" && ch.Spec.TargetPolicyVersion != ch.Status.ActivePolicyVersion {
-		coord := r.Coordinator
-		if coord == nil {
-			coord = rollout.NoopCoordinator{}
+		res, done, err := r.advanceRolloutSync(ctx, &ch, origStatus, svcNS, protocol)
+		if err != nil || !done {
+			return res, err
 		}
-		flushKV := true
-		if ch.Spec.Transport.FlushEPPAndEngineKVCache != nil {
-			flushKV = *ch.Spec.Transport.FlushEPPAndEngineKVCache
-		}
-		syncReq := rollout.SyncRequest{
-			Namespace:                svcNS,
-			RolloutServiceName:       ch.Spec.RolloutServiceRef.Name,
-			EngineEndpoint:           fmt.Sprintf("http://%s.%s.svc:%d", ch.Spec.RolloutServiceRef.Name, svcNS, inferpack.DefaultServingPort),
-			Protocol:                 protocol,
-			TargetPolicyVersion:      ch.Spec.TargetPolicyVersion,
-			DrainTimeout:             time.Duration(ch.Spec.Transport.DrainTimeoutSeconds) * time.Second,
-			AbortInFlightOnTimeout:   ch.Spec.Transport.AbortInFlightOnTimeout,
-			FlushEPPAndEngineKVCache: flushKV,
-		}
-		started := time.Now()
-		ch.Status.Phase = v1.RolloutChannelDraining
-		if err := coord.Drain(ctx, syncReq); err != nil {
-			return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "DrainFailed", err.Error())
-		}
-		ch.Status.Phase = v1.RolloutChannelSyncingWeights
-		if err := coord.SyncWeights(ctx, syncReq); err != nil {
-			return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "WeightSyncFailed", err.Error())
-		}
-		ch.Status.Phase = v1.RolloutChannelFlushingCache
-		if err := coord.FlushCache(ctx, syncReq); err != nil {
-			return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "CacheFlushFailed", err.Error())
-		}
-		ch.Status.ActivePolicyVersion = ch.Spec.TargetPolicyVersion
-		ch.Status.TotalSyncCount++
-		ch.Status.LastSyncDurationMilliseconds = time.Since(started).Milliseconds()
-		recordEvent(r.Recorder, &ch, corev1.EventTypeNormal, "PolicySynced", "SyncWeights",
-			fmt.Sprintf("Synchronized rollout policy version %s", ch.Status.ActivePolicyVersion))
 	}
 
 	payload, _ := json.Marshal(map[string]any{
@@ -205,6 +181,84 @@ func (r *RolloutChannelReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, r.Status().Update(ctx, &ch)
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *RolloutChannelReconciler) advanceRolloutSync(
+	ctx context.Context,
+	ch *v1.RolloutChannel,
+	origStatus *v1.RolloutChannelStatus,
+	svcNS, protocol string,
+) (ctrl.Result, bool, error) {
+	coord := r.Coordinator
+	if coord == nil {
+		coord = rollout.NoopCoordinator{}
+	}
+	flushKV := true
+	if ch.Spec.Transport.FlushEPPAndEngineKVCache != nil {
+		flushKV = *ch.Spec.Transport.FlushEPPAndEngineKVCache
+	}
+	syncReq := rollout.SyncRequest{
+		Namespace:                svcNS,
+		RolloutServiceName:       ch.Spec.RolloutServiceRef.Name,
+		EngineEndpoint:           fmt.Sprintf("http://%s.%s.svc:%d", ch.Spec.RolloutServiceRef.Name, svcNS, inferpack.DefaultServingPort),
+		Protocol:                 protocol,
+		TargetPolicyVersion:      ch.Spec.TargetPolicyVersion,
+		DrainTimeout:             time.Duration(ch.Spec.Transport.DrainTimeoutSeconds) * time.Second,
+		AbortInFlightOnTimeout:   ch.Spec.Transport.AbortInFlightOnTimeout,
+		FlushEPPAndEngineKVCache: flushKV,
+	}
+	started := time.Now()
+	_, isNoop := coord.(rollout.NoopCoordinator)
+	if !isNoop {
+		switch ch.Status.Phase {
+		case "", v1.RolloutChannelIdle, v1.RolloutChannelServing, v1.RolloutChannelFaulted:
+			ch.Status.Phase = v1.RolloutChannelDraining
+			ch.Status.Message = "Draining in-flight requests"
+			if err := coord.Drain(ctx, syncReq); err != nil {
+				return ctrl.Result{}, false, r.faultChannel(ctx, ch, origStatus, "DrainFailed", err.Error())
+			}
+			ch.Status.Phase = v1.RolloutChannelSyncingWeights
+			ch.Status.Message = "Syncing weights to rollout pool"
+			if !equality.Semantic.DeepEqual(origStatus, &ch.Status) {
+				if err := r.Status().Update(ctx, ch); err != nil {
+					return ctrl.Result{}, false, err
+				}
+			}
+			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, false, nil
+		case v1.RolloutChannelDraining, v1.RolloutChannelSyncingWeights:
+			if err := coord.SyncWeights(ctx, syncReq); err != nil {
+				return ctrl.Result{}, false, r.faultChannel(ctx, ch, origStatus, "WeightSyncFailed", err.Error())
+			}
+			ch.Status.Phase = v1.RolloutChannelFlushingCache
+			ch.Status.Message = "Flushing engine and EPP KV cache"
+			if !equality.Semantic.DeepEqual(origStatus, &ch.Status) {
+				if err := r.Status().Update(ctx, ch); err != nil {
+					return ctrl.Result{}, false, err
+				}
+			}
+			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, false, nil
+		case v1.RolloutChannelFlushingCache:
+			if err := coord.FlushCache(ctx, syncReq); err != nil {
+				return ctrl.Result{}, false, r.faultChannel(ctx, ch, origStatus, "CacheFlushFailed", err.Error())
+			}
+		}
+	} else {
+		if err := coord.Drain(ctx, syncReq); err != nil {
+			return ctrl.Result{}, false, r.faultChannel(ctx, ch, origStatus, "DrainFailed", err.Error())
+		}
+		if err := coord.SyncWeights(ctx, syncReq); err != nil {
+			return ctrl.Result{}, false, r.faultChannel(ctx, ch, origStatus, "WeightSyncFailed", err.Error())
+		}
+		if err := coord.FlushCache(ctx, syncReq); err != nil {
+			return ctrl.Result{}, false, r.faultChannel(ctx, ch, origStatus, "CacheFlushFailed", err.Error())
+		}
+	}
+	ch.Status.ActivePolicyVersion = ch.Spec.TargetPolicyVersion
+	ch.Status.TotalSyncCount++
+	ch.Status.LastSyncDurationMilliseconds = time.Since(started).Milliseconds()
+	recordEvent(r.Recorder, ch, corev1.EventTypeNormal, "PolicySynced", "SyncWeights",
+		fmt.Sprintf("Synchronized rollout policy version %s", ch.Status.ActivePolicyVersion))
+	return ctrl.Result{}, true, nil
 }
 
 func (r *RolloutChannelReconciler) faultChannel(

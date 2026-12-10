@@ -215,8 +215,11 @@ func TestRolloutChannelCoordinatorStateMachine(t *testing.T) {
 	coord := &fakeRolloutCoordinator{}
 	r := &RolloutChannelReconciler{Client: cl, APIReader: cl, Scheme: s, Coordinator: coord}
 
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "rl-chan"}}); err != nil {
-		t.Fatalf("Reconcile error: %v", err)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "rl-chan"}}
+	for range 3 {
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("Reconcile error: %v", err)
+		}
 	}
 	if !slices.Equal(coord.steps, []string{"drain", "sync", "flush"}) {
 		t.Errorf("steps = %v, want [drain sync flush]", coord.steps)
@@ -227,12 +230,14 @@ func TestRolloutChannelCoordinatorStateMachine(t *testing.T) {
 		t.Errorf("unexpected status: %+v", cur.Status)
 	}
 
-	// Failure path enters Faulted.
+	// Failure path enters Faulted on step 2 (sync).
 	coord.failOn = "sync"
 	cur.Spec.TargetPolicyVersion = "step-200"
 	_ = cl.Update(context.Background(), &cur)
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "rl-chan"}}); err != nil {
-		t.Fatalf("Reconcile failure path error: %v", err)
+	for range 2 {
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("Reconcile failure path error: %v", err)
+		}
 	}
 	_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "rl-chan"}, &cur)
 	if cur.Status.Phase != v1.RolloutChannelFaulted {

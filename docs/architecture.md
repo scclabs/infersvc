@@ -17,13 +17,18 @@ TokenRateLimitPolicy ──► TokenRateLimitPolicyReconciler ──► 策略 C
 
 `pkg/inferpack` 为纯函数编译器，无 I/O，负责把 CRD 规格编译为上述 Kubernetes 对象；`internal/controller` 负责资源读取、跨命名空间策略校验、OwnerReference 管理与状态回写。
 
-为支撑千至万级规模集群，管理器缓存通过 `DefaultTransform` 剥离所有对象的 `managedFields` 与 `last-applied-configuration`，对 `Pod`/`Deployment`/`Service`/`ConfigMap` 启用 `app.kubernetes.io/managed-by=infersvc` 标签过滤并裁剪未使用的 `Pod.Spec`/`Deployment.Spec.Template`，并使用 `FieldIndexer`（O(1) 索引查询）与定向 Predicate 消除全量扫描与无意义状态重调谐。
+为支撑万级以上规模集群，管理器采用多层性能优化：
+- **缓存裁剪与索引**：通过 `DefaultTransform` 剥离 `managedFields` 与 `last-applied-configuration`，对 `Pod`/`Deployment`/`Service`/`ConfigMap` 启用 `app.kubernetes.io/managed-by=infersvc` 过滤，使用 `FieldIndexer`（O(1) 索引）与定向 Predicate 消除全量扫描；
+- **O(1) 内存 Pod 计费计数表**：通过 `PodCounter` 监听 Pod Informer 增量维护每个服务的计费 Pod 数，消除热路径直连 APIServer `List`；
+- **共享多池 EPP 模式**：支持 `eppMode: Shared` 复用集群级 HA 共享 EPP，万级服务下消除数万个每服务独立 EPP Pod 与 RBAC 对象；
+- **一致性哈希水平分片**：支持 `--shard-id` / `--total-shards` 多活水平扩展；
+- **指标防泄漏**：对象删除时自动清理对应 Prometheus 时间序列。
 
 ## 安全隔离与工作负载加固
 
 - **跨命名空间默认拒绝**：所有跨命名空间 `ModelRef`、`ModelRoute` 后端、`LoRABinding`、`RolloutChannel` 与 `TokenRateLimitPolicy` 引用必须由目标对象注解（`infer.scclabs.dev/allow-cross-namespace` / `allowed-namespaces`）或 Gateway API `ReferenceGrant` 显式授权。
 - **Pod 安全加固**：推理引擎 Pod 默认禁用 `automountServiceAccountToken`、启用 `RuntimeDefault` seccomp 与 `allowPrivilegeEscalation: false`（`capabilities.drop: ["ALL"]`），并禁止用户环境变量覆盖操作员强制注入的 `VLLM_CACHE_SALT`；EPP Pod 额外启用 `runAsNonRoot: true` 与 `readOnlyRootFilesystem: true`。
-- **启动参数与挂载校验**：`MultiNode` Ray 启动脚本对所有 `vllm serve` 参数执行 POSIX 单引号安全转义并拒绝 `$(...)`/控制字符；控制器拒绝 `subPath` `..` 路径穿越、系统目录挂载与非法 `gpuMemoryUtilization`。
+- **启动参数、挂载与 SSRF 校验**：`MultiNode` Ray 启动脚本对所有 `vllm serve` 参数执行 POSIX 单引号安全转义并拒绝 `$(...)`/控制字符；控制器与全量 Admission Webhooks 拒绝 `subPath` `..` 路径穿越、系统目录挂载、非法 `gpuMemoryUtilization`、非法 `storageUri` 及 SSRF 风险的 `prometheusAddress`（禁止环回与 `169.254.169.254` 元数据地址）；`model-fetcher` 凭据采用只读 `0400` 卷挂载（`/var/run/model-credentials`）并支持镜像前缀白名单。
 
 ## 拓扑编译
 

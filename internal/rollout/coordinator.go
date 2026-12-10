@@ -53,16 +53,23 @@ func (NoopCoordinator) SyncWeights(context.Context, SyncRequest) error { return 
 func (NoopCoordinator) FlushCache(context.Context, SyncRequest) error  { return nil }
 
 // HTTPCoordinator invokes standard vLLM/SGLang control endpoints (/sleep, /update_weights,
-// /reset_prefix_cache, /wake_up) on the target rollout service.
+// /reset_prefix_cache, /wake_up) on the target rollout service. Redirects are disabled to
+// prevent SSRF redirection attacks and each step uses a bounded timeout.
 type HTTPCoordinator struct {
-	Client *http.Client
+	Client      *http.Client
+	BearerToken string
 }
 
 func (c *HTTPCoordinator) httpClient() *http.Client {
 	if c.Client != nil {
 		return c.Client
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	return &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func (c *HTTPCoordinator) Drain(ctx context.Context, req SyncRequest) error {
@@ -111,6 +118,9 @@ func (c *HTTPCoordinator) postJSON(ctx context.Context, url string, body any) er
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if c.BearerToken != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.BearerToken)
+	}
 	resp, err := c.httpClient().Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("POST %s: %w", url, err)

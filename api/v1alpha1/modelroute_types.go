@@ -106,6 +106,9 @@ type ModelRouteSpec struct {
 	Backends []RouteBackend `json:"backends"`
 	// +optional
 	FallbackServiceRef *ObjectRef `json:"fallbackServiceRef,omitempty"`
+	// FallbackBackendKind selects whether fallbackServiceRef targets InferencePool (default) or Service.
+	// +optional
+	FallbackBackendKind RouteBackendKind `json:"fallbackBackendKind,omitempty"`
 }
 
 // ModelRouteStatus reports HTTPRoute sync status.

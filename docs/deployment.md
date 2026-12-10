@@ -51,7 +51,14 @@ kubectl get isvc,lora,rchan,mroute,trlp -A
 | `leaderElection` | `false` | 多副本部署建议开启 |
 | `extraArgs` | `[]` | 追加到 manager 容器的启动参数 |
 | `crds.install` / `crds.keep` | `true` / `true` | 安装与卸载时保留 CRD |
-| `webhook.enabled` | `false` | 启用 `LoRABinding` ValidatingWebhook（`failurePolicy: Ignore`） |
+| `webhook.enabled` / `failurePolicy` | `false` / `Fail` | 启用全部 5 个 CRD 的准入 Webhook（含 `InferenceService` Defaulter） |
+| `epp.defaultMode` / `epp.shared.enabled` | `Dedicated` / `false` | 支持 `Dedicated`（单池独立 EPP）、`Shared`（共享多池 HA EPP，大幅降低控制面资源）或 `Disabled` |
+| `sharding.shardID` / `totalShards` | `0` / `1` | 一致性哈希水平分片多活配置，支持万级以上规模 |
+| `integrations.{modelhub,workspace,keda,lws,gateway}.enabled` | `true` | 按需裁剪外部平台 RBAC 权限，支持零外部依赖部署 |
+| `security.{allowedFetcherImagePrefixes,allowedEPPImagePrefixes,allowedPrometheusHosts}` | `[]` | 准入级镜像前缀与 Prometheus Host 白名单，防窃密与 SSRF |
+| `prometheusAddress` | `http://prometheus-operated.monitoring.svc:9090` | KEDA 默认 Prometheus 地址 |
+| `metrics.enabled` / `monitoring.serviceMonitor.enabled` | `true` / `false` | 暴露 `/metrics` 与可选 Prometheus Operator `ServiceMonitor` |
+| `disableLegacyLWSCleanup` | `true` | 跳过旧版同名 LWS 直连 APIServer 查询 |
 | `rbac.create` | `true` | 创建 ClusterRole / ClusterRoleBinding |
 | `serviceAccount.create` / `name` | `true` / `""` | ServiceAccount 配置 |
 | `resources` | 50m/128Mi 请求，500m/512Mi 限制 | 资源配额 |
@@ -65,7 +72,14 @@ Manager CLI 参数（[`cmd/main.go`](../cmd/main.go)）：
 | `--health-probe-bind-address` | `:8081` | `/healthz` 与 `/readyz` |
 | `--leader-elect` | `false` | 启用 Leader 选举（ID: `infer.scclabs.dev`） |
 | `--enable-http2` | `false` | 为 Metrics 服务启用 HTTP/2 |
-| `--enable-webhooks` | `false` | 启用 `LoRABinding` 准入 Webhook（端口 9443） |
+| `--enable-webhooks` | `false` | 启用全部 5 个 CRD 的准入 Webhook（端口 9443） |
+| `--default-epp-mode` | `Dedicated` | 默认 EPP 模式：`Dedicated`、`Shared` 或 `Disabled` |
+| `--shared-epp-service` | `infersvc-system/infersvc-shared-epp` | `Shared` 模式下共享 EPP Service 的 `namespace/name` |
+| `--shard-id` / `--total-shards` | `0` / `1` | 水平分片索引与总分片数 |
+| `--prometheus-address` | `http://prometheus-operated.monitoring.svc:9090` | KEDA 默认 Prometheus 服务器地址 |
+| `--enable-rollout-http-control` | `false` | 启用 `RolloutChannel` 异步 HTTP 引擎控制接口 |
+| `--disable-legacy-lws-cleanup` | `false` | 跳过旧版同名 LWS 的直连 APIServer 清理查询 |
+| `--allowed-fetcher-image-prefixes` / `--allowed-epp-image-prefixes` / `--allowed-prometheus-hosts` | 空 | 准入安全白名单（逗号分隔） |
 | `--kube-api-qps` | `100` | Kubernetes API 客户端持续 QPS 上限 |
 | `--kube-api-burst` | `200` | Kubernetes API 客户端突发请求上限 |
 | `--max-concurrent-reconciles` | `8` | 每个控制器的最大并发调谐 Worker 数 |

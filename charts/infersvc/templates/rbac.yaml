@@ -29,7 +29,7 @@ rules:
     resources: ["deployments"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: [""]
-    resources: ["services", "configmaps", "serviceaccounts"]
+    resources: ["services", "configmaps"{{ if ne .Values.epp.defaultMode "Shared" }}, "serviceaccounts"{{ end }}]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: [""]
     resources: ["events"]
@@ -43,9 +43,11 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  {{- if ne .Values.epp.defaultMode "Shared" }}
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["roles", "rolebindings"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  {{- end }}
   - apiGroups: ["inference.networking.x-k8s.io"]
     resources: ["inferenceobjectives"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
@@ -58,17 +60,14 @@ rules:
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  {{- if .Values.integrations.lws.enabled }}
   - apiGroups: ["leaderworkerset.x-k8s.io"]
     resources: ["leaderworkersets"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  {{- end }}
+  {{- if .Values.integrations.gateway.enabled }}
   - apiGroups: ["inference.networking.k8s.io"]
     resources: ["inferencepools"]
-    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-  - apiGroups: ["keda.sh"]
-    resources: ["scaledobjects"]
-    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-  - apiGroups: ["http.keda.sh"]
-    resources: ["httpscaledobjects"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["httproutes"]
@@ -76,12 +75,25 @@ rules:
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["gateways", "referencegrants"]
     verbs: ["get", "list", "watch"]
+  {{- end }}
+  {{- if .Values.integrations.keda.enabled }}
+  - apiGroups: ["keda.sh"]
+    resources: ["scaledobjects"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["http.keda.sh"]
+    resources: ["httpscaledobjects"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  {{- end }}
+  {{- if .Values.integrations.modelhub.enabled }}
   - apiGroups: ["modelhub.scclabs.dev"]
     resources: ["modelartifacts", "modelcaches"]
     verbs: ["get", "list", "watch"]
+  {{- end }}
+  {{- if .Values.integrations.workspace.enabled }}
   - apiGroups: ["workspace.scclabs.dev"]
     resources: ["instancetypes"]
     verbs: ["get", "list", "watch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

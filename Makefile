@@ -72,8 +72,12 @@ uninstall: manifests kustomize ## Uninstall CRDs from the cluster.
 
 HELM ?= helm
 CHART_DIR ?= charts/infersvc
-CHART_VERSION ?= 0.3.3
+CHART_VERSION ?= $(shell awk '/^version:/{print $$2}' $(CHART_DIR)/Chart.yaml)
 CHART_REPO ?= oci://ghcr.io/scclabs/charts
+
+.PHONY: check-consistency
+check-consistency: ## Verify Chart webhook paths and RBAC stay in sync with generated manifests.
+	./hack/check-consistency.sh
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.
