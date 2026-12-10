@@ -39,9 +39,52 @@ func EPPName(svcName string) string {
 	return svcName + "-epp"
 }
 
-// EPPServiceEndpoint returns the cluster DNS endpoint exposed by EPP.
+// EffectiveEPPMode resolves the active EPP mode for svc, falling back to defaultMode
+// and finally Dedicated for backwards compatibility.
+func EffectiveEPPMode(svc *v1.InferenceService, defaultMode v1.EPPMode) v1.EPPMode {
+	if svc.Spec.RoutingAndCache.EPPMode != "" {
+		return svc.Spec.RoutingAndCache.EPPMode
+	}
+	if defaultMode != "" {
+		return defaultMode
+	}
+	return v1.EPPModeDedicated
+}
+
+// EPPServiceEndpoint returns the cluster DNS endpoint exposed by a dedicated EPP.
 func EPPServiceEndpoint(svc *v1.InferenceService) string {
-	return fmt.Sprintf("%s.%s.svc:%d", EPPName(svc.Name), svc.Namespace, DefaultEPPPort)
+	return EPPServiceEndpointWithMode(svc, v1.EPPModeDedicated, nil)
+}
+
+// EPPServiceEndpointWithMode returns the cluster DNS endpoint for svc's active EPP mode.
+func EPPServiceEndpointWithMode(svc *v1.InferenceService, defaultMode v1.EPPMode, sharedEPP *v1.ObjectRef) string {
+	switch EffectiveEPPMode(svc, defaultMode) {
+	case v1.EPPModeDisabled:
+		return ""
+	case v1.EPPModeShared:
+		ref := resolveSharedEPPRef(svc, sharedEPP)
+		return fmt.Sprintf("%s.%s.svc:%d", ref.Name, ref.Namespace, DefaultEPPPort)
+	default:
+		return fmt.Sprintf("%s.%s.svc:%d", EPPName(svc.Name), svc.Namespace, DefaultEPPPort)
+	}
+}
+
+func resolveSharedEPPRef(svc *v1.InferenceService, defaultRef *v1.ObjectRef) v1.ObjectRef {
+	if ref := svc.Spec.RoutingAndCache.SharedEPPServiceRef; ref != nil && ref.Name != "" {
+		ns := ref.Namespace
+		if ns == "" {
+			ns = svc.Namespace
+		}
+		return v1.ObjectRef{Name: ref.Name, Namespace: ns}
+	}
+	if defaultRef != nil && defaultRef.Name != "" {
+		ns := defaultRef.Namespace
+		if ns == "" {
+			ns = "infersvc-system"
+		}
+		return v1.ObjectRef{Name: defaultRef.Name, Namespace: ns}
+	}
+	return v1.ObjectRef{Name: "infersvc-shared-epp", Namespace: "infersvc-system"}
 }
 
 // CanaryServiceName returns the deterministic ClusterIP Service name for canary pods.
@@ -286,7 +329,7 @@ func RenderEPPDeployment(svc *v1.InferenceService) *appsv1.Deployment {
 							"--tracing=false",
 						},
 						Ports: []corev1.ContainerPort{
-							{Name: "grpc", ContainerPort: DefaultEPPPort, Protocol: corev1.ProtocolTCP},
+							{Name: portNameGRPC, ContainerPort: DefaultEPPPort, Protocol: corev1.ProtocolTCP},
 							{Name: "grpc-health", ContainerPort: DefaultEPPHealthPort, Protocol: corev1.ProtocolTCP},
 						},
 					}},
@@ -311,7 +354,42 @@ func RenderEPPService(svc *v1.InferenceService) *corev1.Service {
 				v1.LabelRole:    roleEPP,
 			},
 			Ports: []corev1.ServicePort{{
-				Name:       "grpc",
+				Name:       portNameGRPC,
+				Port:       DefaultEPPPort,
+				TargetPort: intstr.FromInt32(DefaultEPPPort),
+				Protocol:   corev1.ProtocolTCP,
+			}},
+		},
+	}
+}
+
+// RenderSharedEPPExternalNameService creates a lightweight namespace-local ExternalName
+// Service aliasing a cross-namespace shared EPP Service, because GAIE v1
+// InferencePool.spec.endpointPickerRef only accepts same-namespace Services.
+// Returns nil when EPPMode is not Shared or the shared EPP is already in svc.Namespace.
+func RenderSharedEPPExternalNameService(
+	svc *v1.InferenceService,
+	defaultMode v1.EPPMode,
+	sharedEPP *v1.ObjectRef,
+) *corev1.Service {
+	if EffectiveEPPMode(svc, defaultMode) != v1.EPPModeShared {
+		return nil
+	}
+	ref := resolveSharedEPPRef(svc, sharedEPP)
+	if ref.Namespace == "" || ref.Namespace == svc.Namespace {
+		return nil
+	}
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      EPPName(svc.Name),
+			Namespace: svc.Namespace,
+			Labels:    WorkloadLabels(svc, roleEPP),
+		},
+		Spec: corev1.ServiceSpec{
+			Type:         corev1.ServiceTypeExternalName,
+			ExternalName: fmt.Sprintf("%s.%s.svc.cluster.local", ref.Name, ref.Namespace),
+			Ports: []corev1.ServicePort{{
+				Name:       portNameGRPC,
 				Port:       DefaultEPPPort,
 				TargetPort: intstr.FromInt32(DefaultEPPPort),
 				Protocol:   corev1.ProtocolTCP,
@@ -321,12 +399,36 @@ func RenderEPPService(svc *v1.InferenceService) *corev1.Service {
 }
 
 // RenderInferencePool emits an unstructured Gateway API Inference Extension InferencePool
-// in inference.networking.k8s.io/v1, the version the GAIE CRD serves (v1alpha2 is not served
-// and fails apply with no kind match). Field mapping from v1alpha2:
-//   - selector (flat map)      -> selector.matchLabels
-//   - targetPortNumber         -> targetPorts[].number
-//   - extensionRef             -> endpointPickerRef (kind defaults to Service, so port is required)
+// targeting a dedicated per-service EPP.
 func RenderInferencePool(svc *v1.InferenceService) *unstructured.Unstructured {
+	return RenderInferencePoolWithMode(svc, v1.EPPModeDedicated, nil)
+}
+
+// RenderInferencePoolWithMode emits an InferencePool configured for Dedicated or Shared EPP,
+// or returns nil when EPPMode is Disabled.
+func RenderInferencePoolWithMode(
+	svc *v1.InferenceService,
+	defaultMode v1.EPPMode,
+	sharedEPP *v1.ObjectRef,
+) *unstructured.Unstructured {
+	mode := EffectiveEPPMode(svc, defaultMode)
+	if mode == v1.EPPModeDisabled {
+		return nil
+	}
+	targetSvcName := EPPName(svc.Name)
+	if mode == v1.EPPModeShared {
+		ref := resolveSharedEPPRef(svc, sharedEPP)
+		if ref.Namespace == "" || ref.Namespace == svc.Namespace {
+			targetSvcName = ref.Name
+		}
+	}
+	eppRef := map[string]any{
+		fieldName: targetSvcName,
+		fieldKind: "Service",
+		fieldPort: map[string]any{
+			"number": int64(DefaultEPPPort),
+		},
+	}
 	return newNamespacedUnstructured(
 		"inference.networking.k8s.io/v1",
 		"InferencePool",
@@ -343,13 +445,7 @@ func RenderInferencePool(svc *v1.InferenceService) *unstructured.Unstructured {
 			"targetPorts": []any{
 				map[string]any{"number": int64(DefaultServingPort)},
 			},
-			"endpointPickerRef": map[string]any{
-				fieldName: EPPName(svc.Name),
-				fieldKind: "Service",
-				fieldPort: map[string]any{
-					"number": int64(DefaultEPPPort),
-				},
-			},
+			"endpointPickerRef": eppRef,
 		},
 	)
 }

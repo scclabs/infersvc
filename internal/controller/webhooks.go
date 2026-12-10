@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -60,8 +62,13 @@ func (d *InferenceServiceDefaulter) Default(_ context.Context, svc *v1.Inference
 	return nil
 }
 
-// InferenceServiceValidator rejects invalid InferenceService specs at admission time.
-type InferenceServiceValidator struct{}
+// InferenceServiceValidator rejects invalid InferenceService specs at admission time
+// and enforces optional security allowlists for fetcher/EPP images and Prometheus hosts.
+type InferenceServiceValidator struct {
+	AllowedFetcherImagePrefixes []string
+	AllowedEPPImagePrefixes     []string
+	AllowedPrometheusHosts      []string
+}
 
 var _ admission.Validator[*v1.InferenceService] = &InferenceServiceValidator{}
 
@@ -85,6 +92,13 @@ func (v *InferenceServiceValidator) validate(svc *v1.InferenceService) (admissio
 			field.ErrorList{field.Invalid(field.NewPath("spec"), svc.Name, err.Error())},
 		)
 	}
+	if err := v.validateSecurityAllowlists(svc); err != nil {
+		return nil, apierrors.NewInvalid(
+			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "InferenceService"},
+			svc.Name,
+			field.ErrorList{field.Forbidden(field.NewPath("spec"), err.Error())},
+		)
+	}
 	var warnings admission.Warnings
 	if inferpack.EffectiveTopology(svc.Spec.Topology) == v1.TopologyMultiNode {
 		tp := max(svc.Spec.Topology.TensorParallelSize, 1)
@@ -97,6 +111,63 @@ func (v *InferenceServiceValidator) validate(svc *v1.InferenceService) (admissio
 		}
 	}
 	return warnings, nil
+}
+
+func (v *InferenceServiceValidator) validateSecurityAllowlists(svc *v1.InferenceService) error {
+	if img := strings.TrimSpace(svc.Spec.ModelRef.FetcherImage); img != "" && len(v.AllowedFetcherImagePrefixes) > 0 {
+		if !matchesAnyPrefix(img, v.AllowedFetcherImagePrefixes) {
+			return fmt.Errorf("spec.modelRef.fetcherImage %q is not in allowed image prefixes", img)
+		}
+	}
+	if img := strings.TrimSpace(svc.Spec.RoutingAndCache.EPPImage); img != "" && len(v.AllowedEPPImagePrefixes) > 0 {
+		if !matchesAnyPrefix(img, v.AllowedEPPImagePrefixes) {
+			return fmt.Errorf("spec.routingAndCache.eppImage %q is not in allowed image prefixes", img)
+		}
+	}
+	if len(v.AllowedPrometheusHosts) > 0 {
+		for _, as := range []*v1.AutoscalingSpec{
+			svc.Spec.Autoscaling,
+			func() *v1.AutoscalingSpec {
+				if svc.Spec.Topology.PrefillPool != nil {
+					return svc.Spec.Topology.PrefillPool.Autoscaling
+				}
+				return nil
+			}(),
+			func() *v1.AutoscalingSpec {
+				if svc.Spec.Topology.DecodePool != nil {
+					return svc.Spec.Topology.DecodePool.Autoscaling
+				}
+				return nil
+			}(),
+		} {
+			if as == nil || strings.TrimSpace(as.PrometheusAddress) == "" {
+				continue
+			}
+			u, err := url.Parse(strings.TrimSpace(as.PrometheusAddress))
+			if err != nil || !matchesAnyExact(strings.ToLower(u.Hostname()), v.AllowedPrometheusHosts) {
+				return fmt.Errorf("prometheusAddress %q host is not in allowed Prometheus hosts", as.PrometheusAddress)
+			}
+		}
+	}
+	return nil
+}
+
+func matchesAnyPrefix(val string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if p = strings.TrimSpace(p); p != "" && strings.HasPrefix(val, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAnyExact(val string, allowed []string) bool {
+	for _, a := range allowed {
+		if strings.EqualFold(strings.TrimSpace(a), val) {
+			return true
+		}
+	}
+	return false
 }
 
 // ModelRouteValidator rejects malformed ModelRoute specs at admission time.

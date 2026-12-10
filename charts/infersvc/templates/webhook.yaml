@@ -57,7 +57,7 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /validate-infer-scclabs-dev-v1alpha1-lorabinding
         port: 443
-    failurePolicy: Ignore
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
     sideEffects: None
     rules:
       - apiGroups: ["infer.scclabs.dev"]
@@ -72,7 +72,7 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /validate-infer-scclabs-dev-v1alpha1-inferenceservice
         port: 443
-    failurePolicy: Fail
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
     sideEffects: None
     rules:
       - apiGroups: ["infer.scclabs.dev"]

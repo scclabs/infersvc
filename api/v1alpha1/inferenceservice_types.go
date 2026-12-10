@@ -75,6 +75,15 @@ const (
 	KVCacheRoutingPreciseEvents KVCacheRoutingMode = "PreciseEvents"
 )
 
+// +kubebuilder:validation:Enum=Dedicated;Shared;Disabled
+type EPPMode string
+
+const (
+	EPPModeDedicated EPPMode = "Dedicated"
+	EPPModeShared    EPPMode = "Shared"
+	EPPModeDisabled  EPPMode = "Disabled"
+)
+
 // +kubebuilder:validation:Enum=RollingUpdate;Canary;ManualBatch
 type RolloutStrategy string
 
@@ -260,6 +269,13 @@ type RoutingAndCacheSpec struct {
 	// EPPImage optionally overrides the Endpoint Picker deployment image.
 	// +optional
 	EPPImage string `json:"eppImage,omitempty"`
+	// EPPMode selects Dedicated (per-service EPP Deployment), Shared (cluster shared EPP),
+	// or Disabled (no EPP/InferencePool). When omitted, inherits manager default.
+	// +optional
+	EPPMode EPPMode `json:"eppMode,omitempty"`
+	// SharedEPPServiceRef optionally overrides the shared EPP Service when eppMode is Shared.
+	// +optional
+	SharedEPPServiceRef *ObjectRef `json:"sharedEPPServiceRef,omitempty"`
 }
 
 // MultiLoRASpec declares capacity bounds for dynamically loaded LoRA adapters.

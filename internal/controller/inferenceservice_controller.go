@@ -56,6 +56,13 @@ type InferenceServiceReconciler struct {
 	Now                      func() time.Time
 	MaxConcurrentReconciles  int
 	DefaultPrometheusAddress string
+	DefaultEPPMode           v1.EPPMode
+	SharedEPPServiceRef      *v1.ObjectRef
+	PodCounter               *PodCounter
+	Fingerprints             *FingerprintCache
+	ShardID                  int
+	TotalShards              int
+	DisableLegacyLWSCleanup  bool
 }
 
 // +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;rolloutchannels,verbs=get;list;watch
@@ -87,9 +94,14 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	var svc v1.InferenceService
 	if err := r.Get(ctx, req.NamespacedName, &svc); err != nil {
+		if apierrors.IsNotFound(err) {
+			metrics.DeleteServiceMetrics(req.Namespace, req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !svc.DeletionTimestamp.IsZero() {
+		metrics.DeleteServiceMetrics(svc.Namespace, svc.Name)
+		r.Fingerprints.Invalidate(svc.UID)
 		return ctrl.Result{}, nil
 	}
 
@@ -136,8 +148,13 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	svc.Status.ObservedGeneration = svc.Generation
 	svc.Status.ActiveModelDigest = mount.ActiveDigest
 	svc.Status.BoundModelCache = mount.BoundCache
-	svc.Status.InferencePoolName = inferpack.InferencePoolName(svc.Name)
-	svc.Status.EPPServiceEndpoint = inferpack.EPPServiceEndpoint(&svc)
+	eppMode := inferpack.EffectiveEPPMode(&svc, r.DefaultEPPMode)
+	if eppMode == v1.EPPModeDisabled {
+		svc.Status.InferencePoolName = ""
+	} else {
+		svc.Status.InferencePoolName = inferpack.InferencePoolName(svc.Name)
+	}
+	svc.Status.EPPServiceEndpoint = inferpack.EPPServiceEndpointWithMode(&svc, r.DefaultEPPMode, r.SharedEPPServiceRef)
 	svc.Status.CurrentRevision = inferpack.RevisionHash(&svc)
 
 	// Status and metering count Pods, not workload replicas: a MultiNode
@@ -244,10 +261,11 @@ func (r *InferenceServiceReconciler) reconcileWorkloads(
 	mount inferpack.ModelMountSpec,
 ) (int32, error) {
 	if topo == v1.TopologyMultiNode {
-		// Drop the pre-rename object before applying the new one: it still holds
-		// the GPUs the new group needs (#73).
-		if err := r.deleteLegacyLeaderWorkerSet(ctx, svc); err != nil {
-			return 0, err
+		// Drop the pre-rename object before applying the new one unless disabled (#73).
+		if !r.DisableLegacyLWSCleanup {
+			if err := r.deleteLegacyLeaderWorkerSet(ctx, svc); err != nil {
+				return 0, err
+			}
 		}
 		lws, err := inferpack.RenderLeaderWorkerSet(svc, mount)
 		if err != nil {
@@ -333,29 +351,50 @@ func (r *InferenceServiceReconciler) reconcileEPPAndAutoscaling(
 		return false, nil, err
 	}
 
-	// The EPP runs as its own ServiceAccount with a namespaced read-only Role (#49). Apply
-	// them before the Deployment that references the ServiceAccount.
-	eppSA := inferpack.RenderEPPServiceAccount(svc)
-	eppRole := inferpack.RenderEPPRole(svc)
-	eppRB := inferpack.RenderEPPRoleBinding(svc)
-	for _, obj := range []client.Object{eppSA, eppRole, eppRB} {
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, obj); err != nil {
+	eppMode := inferpack.EffectiveEPPMode(svc, r.DefaultEPPMode)
+	switch eppMode {
+	case v1.EPPModeDedicated:
+		// The EPP runs as its own ServiceAccount with a namespaced read-only Role (#49). Apply
+		// them before the Deployment that references the ServiceAccount.
+		eppSA := inferpack.RenderEPPServiceAccount(svc)
+		eppRole := inferpack.RenderEPPRole(svc)
+		eppRB := inferpack.RenderEPPRoleBinding(svc)
+		for _, obj := range []client.Object{eppSA, eppRole, eppRB} {
+			if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, obj); err != nil {
+				return false, nil, err
+			}
+		}
+
+		eppDep := inferpack.RenderEPPDeployment(svc)
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, eppDep); err != nil {
 			return false, nil, err
+		}
+
+		eppSvc := inferpack.RenderEPPService(svc)
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, eppSvc); err != nil {
+			return false, nil, err
+		}
+	case v1.EPPModeShared:
+		if extSvc := inferpack.RenderSharedEPPExternalNameService(svc, r.DefaultEPPMode, r.SharedEPPServiceRef); extSvc != nil {
+			if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, extSvc); err != nil {
+				return false, nil, err
+			}
 		}
 	}
 
-	eppDep := inferpack.RenderEPPDeployment(svc)
-	if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, eppDep); err != nil {
-		return false, nil, err
+	if pool := inferpack.RenderInferencePoolWithMode(svc, r.DefaultEPPMode, r.SharedEPPServiceRef); pool != nil {
+		poolApplied, poolErr = inferencePoolApplyResult(
+			applyOwned(ctx, r.Client, r.Scheme, svc, pool))
+	} else {
+		poolApplied = true
 	}
 
-	eppSvc := inferpack.RenderEPPService(svc)
-	if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, eppSvc); err != nil {
-		return false, nil, err
+	if svc.Spec.DesiredState == v1.DesiredStateStopped {
+		if cleanErr := r.cleanupAutoscalingAndObjectiveOnStop(ctx, svc); cleanErr != nil {
+			return poolApplied, poolErr, cleanErr
+		}
+		return poolApplied, poolErr, nil
 	}
-
-	poolApplied, poolErr = inferencePoolApplyResult(
-		applyOwned(ctx, r.Client, r.Scheme, svc, inferpack.RenderInferencePool(svc)))
 
 	if obj := inferpack.RenderInferenceObjective(svc); obj != nil {
 		if _, objErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, obj); objErr != nil {
@@ -518,8 +557,12 @@ func (r *InferenceServiceReconciler) deleteLegacyLeaderWorkerSet(
 // an older revision still hold GPUs during a rollout and are still metered, so
 // there is no revision filter (#65).
 func (r *InferenceServiceReconciler) countBillingPods(ctx context.Context, svc *v1.InferenceService) (int32, error) {
-	// A direct read avoids a cluster-wide Pod informer and sees Pods created
-	// moments ago, which the cache may still lack.
+	if r.PodCounter != nil {
+		if count, ok := r.PodCounter.Count(svc.Namespace, svc.Name); ok {
+			return count, nil
+		}
+	}
+	// Fallback when PodCounter is unset or not yet synced (e.g. unit tests).
 	var pods corev1.PodList
 	if err := r.reader().List(ctx, &pods,
 		client.InNamespace(svc.Namespace),
@@ -582,8 +625,10 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	case readyReplicas >= desiredPods && desiredPods > 0:
 		svc.Status.Phase = v1.ServicePhaseReady
 		svc.Status.Message = ""
-		t := metav1.NewTime(now)
-		svc.Status.LastActiveTime = &t
+		if svc.Status.LastActiveTime == nil || now.Sub(svc.Status.LastActiveTime.Time) >= 5*time.Minute {
+			t := metav1.NewTime(now)
+			svc.Status.LastActiveTime = &t
+		}
 	default:
 		svc.Status.Phase = v1.ServicePhaseStarting
 		svc.Status.Message = "Waiting for serving replicas"
@@ -841,6 +886,12 @@ func equalServiceStatus(a, b *v1.InferenceServiceStatus) bool {
 		a.BillingTotals != b.BillingTotals {
 		return false
 	}
+	if (a.LastActiveTime == nil) != (b.LastActiveTime == nil) {
+		return false
+	}
+	if a.LastActiveTime != nil && !a.LastActiveTime.Equal(b.LastActiveTime) {
+		return false
+	}
 	if !slices.EqualFunc(a.Segments, b.Segments, equalBillingSegment) {
 		return false
 	}
@@ -876,7 +927,10 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 	bldr := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.InferenceService{}, builder.WithPredicates(specOrMetaChangedPredicate())).
+		For(&v1.InferenceService{}, builder.WithPredicates(
+			specOrMetaChangedPredicate(),
+			shardPredicate(r.ShardID, r.TotalShards),
+		)).
 		Owns(&appsv1.Deployment{}, builder.WithPredicates(deploymentChangedPredicate())).
 		Owns(&corev1.Service{}, builder.WithPredicates(serviceChangedPredicate())).
 		Owns(&v1.ModelRoute{}, builder.WithPredicates(specOrMetaChangedPredicate())).
@@ -990,4 +1044,41 @@ func nextServiceCronRequeue(svc *v1.InferenceService, now time.Time) (time.Durat
 		check(svc.Spec.Topology.DecodePool.Autoscaling)
 	}
 	return best, found
+}
+
+func (r *InferenceServiceReconciler) cleanupAutoscalingAndObjectiveOnStop(
+	ctx context.Context,
+	svc *v1.InferenceService,
+) error {
+	scaledObjectGVK := schema.GroupVersionKind{Group: "keda.sh", Version: "v1alpha1", Kind: "ScaledObject"}
+	targets := []struct {
+		gvk  schema.GroupVersionKind
+		name string
+	}{
+		{scaledObjectGVK, svc.Name + "-keda"},
+		{scaledObjectGVK, svc.Name + "-prefill-keda"},
+		{scaledObjectGVK, svc.Name + "-decode-keda"},
+		{schema.GroupVersionKind{Group: "http.keda.sh", Version: "v1alpha1", Kind: "HTTPScaledObject"}, svc.Name + "-http-keda"},
+		{
+			schema.GroupVersionKind{Group: "inference.networking.x-k8s.io", Version: "v1alpha2", Kind: "InferenceObjective"},
+			inferpack.InferenceObjectiveName(svc.Name),
+		},
+	}
+	for _, t := range targets {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(t.gvk)
+		err := r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: t.name}, obj)
+		if isCRDNotInstalled(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if metav1.IsControlledBy(obj, svc) {
+			if delErr := client.IgnoreNotFound(r.Delete(ctx, obj)); delErr != nil {
+				return delErr
+			}
+		}
+	}
+	return nil
 }

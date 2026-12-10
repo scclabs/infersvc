@@ -56,6 +56,22 @@ spec:
             {{- if .Values.webhook.enabled }}
             - --enable-webhooks=true
             {{- end }}
+            - --default-epp-mode={{ .Values.epp.defaultMode }}
+            - --shared-epp-service={{ .Release.Namespace }}/{{ .Values.epp.shared.serviceName }}
+            - --shard-id={{ .Values.sharding.shardID }}
+            - --total-shards={{ .Values.sharding.totalShards }}
+            {{- if .Values.disableLegacyLWSCleanup }}
+            - --disable-legacy-lws-cleanup=true
+            {{- end }}
+            {{- if .Values.security.allowedFetcherImagePrefixes }}
+            - --allowed-fetcher-image-prefixes={{ join "," .Values.security.allowedFetcherImagePrefixes }}
+            {{- end }}
+            {{- if .Values.security.allowedEPPImagePrefixes }}
+            - --allowed-epp-image-prefixes={{ join "," .Values.security.allowedEPPImagePrefixes }}
+            {{- end }}
+            {{- if .Values.security.allowedPrometheusHosts }}
+            - --allowed-prometheus-hosts={{ join "," .Values.security.allowedPrometheusHosts }}
+            {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

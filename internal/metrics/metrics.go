@@ -128,3 +128,13 @@ func ObserveServiceStatus(svc *v1.InferenceService) {
 	ServiceDesiredReplicas.WithLabelValues(svc.Namespace, svc.Name).Set(float64(svc.Status.DesiredReplicas))
 	ServiceActiveLoRAs.WithLabelValues(svc.Namespace, svc.Name).Set(float64(svc.Status.ActiveLoRABindings))
 }
+
+// DeleteServiceMetrics removes all per-service Prometheus time series when an
+// InferenceService is deleted so long-running operators never leak cardinality.
+func DeleteServiceMetrics(namespace, name string) {
+	match := prometheus.Labels{labelNamespace: namespace, labelName: name}
+	ServicePhase.DeletePartialMatch(match)
+	ServiceReadyReplicas.DeleteLabelValues(namespace, name)
+	ServiceDesiredReplicas.DeleteLabelValues(namespace, name)
+	ServiceActiveLoRAs.DeleteLabelValues(namespace, name)
+}

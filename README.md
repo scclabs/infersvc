@@ -57,6 +57,8 @@ make manifests generate fmt vet && make test && make lint && make helm-lint
 | [`docs/deployment.md`](docs/deployment.md) | 前置条件、Helm 安装与升级、Chart/Manager 参数与本地开发部署 |
 | [`docs/operations.md`](docs/operations.md) | 观测命令与常见状态排查 |
 | [`docs/development.md`](docs/development.md) | 目录结构、开发红线、本地校验命令与 CI/CD 发布 |
+| [`docs/recommended-features-plan.md`](docs/recommended-features-plan.md) | 常见生产功能（F1~F13）设计与实施方案 |
+| [`docs/architecture-simplification-and-scale-plan.md`](docs/architecture-simplification-and-scale-plan.md) | 架构解耦、简化、一致性、性能规模与安全零缺陷实施方案 |
 
 ## 许可
 

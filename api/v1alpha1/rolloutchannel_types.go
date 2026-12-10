@@ -50,9 +50,15 @@ type RolloutTransportSpec struct {
 	FlushEPPAndEngineKVCache *bool `json:"flushEPPAndEngineKVCache,omitempty"`
 }
 
-// RolloutChannelSpec couples an upstream TrainTask RL actor to a RLRollout InferenceService.
+// RolloutChannelSpec couples an upstream RL actor workload to an RLRollout InferenceService.
 type RolloutChannelSpec struct {
-	TrainTaskRef      ObjectRef            `json:"trainTaskRef"`
+	TrainTaskRef ObjectRef `json:"trainTaskRef"`
+	// TrainTaskAPIGroup optionally overrides the upstream actor API group (default trainjob.scclabs.dev).
+	// +optional
+	TrainTaskAPIGroup string `json:"trainTaskAPIGroup,omitempty"`
+	// TrainTaskKind optionally overrides the upstream actor Kind (default TrainTask).
+	// +optional
+	TrainTaskKind     string               `json:"trainTaskKind,omitempty"`
 	RolloutServiceRef ObjectRef            `json:"rolloutServiceRef"`
 	Transport         RolloutTransportSpec `json:"transport,omitempty"`
 	// TargetPolicyVersion triggers a new synchronized policy barrier when updated.

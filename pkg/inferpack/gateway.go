@@ -92,7 +92,11 @@ func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
 		if ns == "" {
 			ns = route.Namespace
 		}
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, v1.RouteBackendInferencePool, 1))
+		fbKind := route.Spec.FallbackBackendKind
+		if fbKind == "" {
+			fbKind = v1.RouteBackendInferencePool
+		}
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, fbKind, 1))
 	}
 
 	rule := map[string]any{

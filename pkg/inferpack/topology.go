@@ -23,6 +23,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -58,6 +60,10 @@ const (
 	DefaultShmVolumeName = "dshm"
 	// DefaultModelVolumeName is the read-only model weight PVC volume name.
 	DefaultModelVolumeName = "model-weights"
+	// DefaultCredentialsVolumeName is the read-only Secret volume mounted into model-fetcher.
+	DefaultCredentialsVolumeName = "model-credentials"
+	// DefaultCredentialsMountPath is the read-only mount path for model-fetcher credentials.
+	DefaultCredentialsMountPath = "/var/run/model-credentials"
 	// DefaultModelFetcherImage is the default init container image for spec.modelRef.storageUri.
 	DefaultModelFetcherImage = "ghcr.io/scclabs/model-fetcher:v0.1.0"
 	// DefaultTerminationGracePeriodSeconds gives streaming inference requests time to drain.
@@ -251,6 +257,25 @@ func ValidateInferenceService(svc *v1.InferenceService) error {
 			return err
 		}
 	}
+	if err := validateAutoscalingSecurity(svc.Spec.Autoscaling, "spec.autoscaling"); err != nil {
+		return err
+	}
+	if svc.Spec.Topology.PrefillPool != nil {
+		err := validateAutoscalingSecurity(
+			svc.Spec.Topology.PrefillPool.Autoscaling, "spec.topology.prefillPool.autoscaling",
+		)
+		if err != nil {
+			return err
+		}
+	}
+	if svc.Spec.Topology.DecodePool != nil {
+		err := validateAutoscalingSecurity(
+			svc.Spec.Topology.DecodePool.Autoscaling, "spec.topology.decodePool.autoscaling",
+		)
+		if err != nil {
+			return err
+		}
+	}
 	for i, arg := range svc.Spec.Engine.ExtraArgs {
 		if strings.ContainsAny(arg, "\x00\r\n") || strings.Contains(arg, "$(") {
 			return fmt.Errorf("spec.engine.extraArgs[%d] contains forbidden control characters or $(...) substitution", i)
@@ -273,6 +298,41 @@ func validateStorageURI(uri string) error {
 		}
 	}
 	return fmt.Errorf("must use a supported scheme (s3://, gs://, hf://, oci://, http://, https://), got %q", uri)
+}
+
+func validateAutoscalingSecurity(as *v1.AutoscalingSpec, fieldPath string) error {
+	if as == nil || strings.TrimSpace(as.PrometheusAddress) == "" {
+		return nil
+	}
+	if err := ValidatePrometheusAddress(as.PrometheusAddress); err != nil {
+		return fmt.Errorf("%s.prometheusAddress: %w", fieldPath, err)
+	}
+	return nil
+}
+
+// ValidatePrometheusAddress rejects SSRF-prone URLs (non-HTTP(S), loopback,
+// unspecified, and link-local/cloud metadata addresses).
+func ValidatePrometheusAddress(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("scheme must be http or https, got %q", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return fmt.Errorf("host must not be empty")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("loopback host %q is forbidden", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return fmt.Errorf("non-routable or metadata IP %q is forbidden", host)
+		}
+	}
+	return nil
 }
 
 func validateVolumeSubPath(subPath string) error {
@@ -741,6 +801,18 @@ func buildWorkerPodTemplate(
 			MountPath: mountPath,
 			ReadOnly:  true,
 		})
+		if svc.Spec.ModelRef.CredentialsSecretRef != "" {
+			mode := int32(0o400)
+			volumes = append(volumes, corev1.Volume{
+				Name: DefaultCredentialsVolumeName,
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName:  svc.Spec.ModelRef.CredentialsSecretRef,
+						DefaultMode: &mode,
+					},
+				},
+			})
+		}
 		initContainers = append(initContainers, buildModelFetcherInitContainer(svc, mountPath))
 	}
 	for _, ev := range svc.Spec.Volumes {
@@ -982,29 +1054,30 @@ func buildModelFetcherInitContainer(svc *v1.InferenceService, mountPath string) 
 	if img == "" {
 		img = DefaultModelFetcherImage
 	}
-	c := corev1.Container{
-		Name:  "model-fetcher",
-		Image: img,
-		Args:  []string{"--source=" + svc.Spec.ModelRef.StorageURI, "--target=" + mountPath},
-		VolumeMounts: []corev1.VolumeMount{{
-			Name:      DefaultModelVolumeName,
-			MountPath: mountPath,
-		}},
+	args := []string{"--source=" + svc.Spec.ModelRef.StorageURI, "--target=" + mountPath}
+	volMounts := []corev1.VolumeMount{{
+		Name:      DefaultModelVolumeName,
+		MountPath: mountPath,
+	}}
+	if svc.Spec.ModelRef.CredentialsSecretRef != "" {
+		args = append(args, "--credentials-dir="+DefaultCredentialsMountPath)
+		volMounts = append(volMounts, corev1.VolumeMount{
+			Name:      DefaultCredentialsVolumeName,
+			MountPath: DefaultCredentialsMountPath,
+			ReadOnly:  true,
+		})
+	}
+	return corev1.Container{
+		Name:         "model-fetcher",
+		Image:        img,
+		Args:         args,
+		VolumeMounts: volMounts,
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: new(false),
+			ReadOnlyRootFilesystem:   new(true),
 			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
 		},
 	}
-	if svc.Spec.ModelRef.CredentialsSecretRef != "" {
-		c.EnvFrom = []corev1.EnvFromSource{{
-			SecretRef: &corev1.SecretEnvSource{
-				LocalObjectReference: corev1.LocalObjectReference{
-					Name: svc.Spec.ModelRef.CredentialsSecretRef,
-				},
-			},
-		}}
-	}
-	return c
 }
 
 func applySchedulingSpec(svc *v1.InferenceService, res v1.WorkerResources, role string, podSpec *corev1.PodSpec) {

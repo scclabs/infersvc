@@ -17,15 +17,19 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -58,6 +62,14 @@ func main() {
 	var maxConcurrentReconciles int
 	var prometheusAddress string
 	var enableRolloutHTTP bool
+	var defaultEPPMode string
+	var sharedEPPService string
+	var shardID int
+	var totalShards int
+	var disableLegacyLWS bool
+	var allowedFetcherPrefixes string
+	var allowedEPPPrefixes string
+	var allowedPromHosts string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
@@ -70,6 +82,20 @@ func main() {
 		"Default Prometheus server address for KEDA autoscaling triggers.")
 	flag.BoolVar(&enableRolloutHTTP, "enable-rollout-http-control", false,
 		"Enable direct HTTP engine control calls (/sleep, /update_weights, /reset_prefix_cache, /wake_up) in RolloutChannel.")
+	flag.StringVar(&defaultEPPMode, "default-epp-mode", string(v1.EPPModeDedicated),
+		"Default EPP mode for InferenceServices: Dedicated, Shared, or Disabled.")
+	flag.StringVar(&sharedEPPService, "shared-epp-service", "infersvc-system/infersvc-shared-epp",
+		"Namespace/Name of the shared EPP Service when default-epp-mode or eppMode is Shared.")
+	flag.IntVar(&shardID, "shard-id", 0, "Zero-based shard index for horizontally sharded managers.")
+	flag.IntVar(&totalShards, "total-shards", 1, "Total number of manager shards (1 disables sharding).")
+	flag.BoolVar(&disableLegacyLWS, "disable-legacy-lws-cleanup", false,
+		"Skip direct APIServer lookup for pre-#73 same-named LeaderWorkerSet cleanup.")
+	flag.StringVar(&allowedFetcherPrefixes, "allowed-fetcher-image-prefixes", "",
+		"Comma-separated allowlist of container image prefixes for spec.modelRef.fetcherImage.")
+	flag.StringVar(&allowedEPPPrefixes, "allowed-epp-image-prefixes", "",
+		"Comma-separated allowlist of container image prefixes for spec.routingAndCache.eppImage.")
+	flag.StringVar(&allowedPromHosts, "allowed-prometheus-hosts", "",
+		"Comma-separated allowlist of hostnames allowed in spec.autoscaling.prometheusAddress.")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -110,6 +136,39 @@ func main() {
 		rolloutCoord = &rollout.HTTPCoordinator{}
 	}
 
+	podCounter := controller.NewPodCounter()
+	if podInf, infErr := mgr.GetCache().GetInformer(context.Background(), &corev1.Pod{}); infErr == nil {
+		_, _ = podInf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+			AddFunc: func(obj any) {
+				if p, ok := obj.(*corev1.Pod); ok {
+					podCounter.Observe(p)
+				}
+			},
+			UpdateFunc: func(_, newObj any) {
+				if p, ok := newObj.(*corev1.Pod); ok {
+					podCounter.Observe(p)
+				}
+			},
+			DeleteFunc: func(obj any) {
+				if p, ok := obj.(*corev1.Pod); ok {
+					podCounter.Delete(p)
+					return
+				}
+				if d, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+					if p, ok := d.Obj.(*corev1.Pod); ok {
+						podCounter.Delete(p)
+					}
+				}
+			},
+		})
+		podCounter.MarkSynced()
+	}
+
+	var sharedEPPRef *v1.ObjectRef
+	if parts := strings.SplitN(strings.TrimSpace(sharedEPPService), "/", 2); len(parts) == 2 && parts[1] != "" {
+		sharedEPPRef = &v1.ObjectRef{Namespace: parts[0], Name: parts[1]}
+	}
+
 	if err := (&controller.InferenceServiceReconciler{
 		Client:                   mgr.GetClient(),
 		APIReader:                mgr.GetAPIReader(),
@@ -117,6 +176,13 @@ func main() {
 		Recorder:                 recorder,
 		MaxConcurrentReconciles:  maxConcurrentReconciles,
 		DefaultPrometheusAddress: prometheusAddress,
+		DefaultEPPMode:           v1.EPPMode(defaultEPPMode),
+		SharedEPPServiceRef:      sharedEPPRef,
+		PodCounter:               podCounter,
+		Fingerprints:             controller.NewFingerprintCache(),
+		ShardID:                  shardID,
+		TotalShards:              totalShards,
+		DisableLegacyLWSCleanup:  disableLegacyLWS,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "inferenceservice")
 		os.Exit(1)
@@ -170,7 +236,11 @@ func main() {
 		}
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
 			WithDefaulter(&controller.InferenceServiceDefaulter{}).
-			WithValidator(&controller.InferenceServiceValidator{}).
+			WithValidator(&controller.InferenceServiceValidator{
+				AllowedFetcherImagePrefixes: splitCSV(allowedFetcherPrefixes),
+				AllowedEPPImagePrefixes:     splitCSV(allowedEPPPrefixes),
+				AllowedPrometheusHosts:      splitCSV(allowedPromHosts),
+			}).
 			Complete(); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "inferenceservice")
 			os.Exit(1)
@@ -209,4 +279,18 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
