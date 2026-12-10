@@ -287,14 +287,8 @@ var _ = Describe("InferSvc controllers", func() {
 				},
 			},
 		}
-		Expect(k8sClient.Create(ctx, invalidPolicy)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, invalidPolicy) })
-
-		Eventually(func(g Gomega) {
-			var cur v1.TokenRateLimitPolicy
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: invalidPolicy.Name, Namespace: invalidPolicy.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.RateLimitPhaseInvalid))
-		}, testTimeout, testInterval).Should(Succeed())
+		err := k8sClient.Create(ctx, invalidPolicy)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected TokenRateLimitPolicy validating webhook to reject unknown defaultTier, got %v", err)
 	})
 
 	It("projects ModelRoute, TokenRateLimitPolicy, and LoRABinding companions", func() {

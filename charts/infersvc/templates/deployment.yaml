@@ -40,9 +40,19 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
+            {{- if or .Values.metrics.enabled .Values.monitoring.serviceMonitor.enabled }}
+            - --metrics-bind-address=:{{ .Values.metrics.port }}
+            {{- else }}
             - --metrics-bind-address=0
+            {{- end }}
             - --health-probe-bind-address=:8081
             - --leader-elect={{ .Values.leaderElection }}
+            {{- if .Values.prometheusAddress }}
+            - --prometheus-address={{ .Values.prometheusAddress }}
+            {{- end }}
+            {{- if .Values.rolloutHTTPControl }}
+            - --enable-rollout-http-control=true
+            {{- end }}
             {{- if .Values.webhook.enabled }}
             - --enable-webhooks=true
             {{- end }}
@@ -53,6 +63,11 @@ spec:
             - name: health
               containerPort: 8081
               protocol: TCP
+            {{- if or .Values.metrics.enabled .Values.monitoring.serviceMonitor.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
             {{- if .Values.webhook.enabled }}
             - name: webhook-server
               containerPort: 9443

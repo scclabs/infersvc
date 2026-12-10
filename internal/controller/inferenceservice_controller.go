@@ -25,6 +25,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,16 +43,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/metrics"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
 // InferenceServiceReconciler compiles InferenceService objects into workloads, llm-d objects, and autoscalers.
 type InferenceServiceReconciler struct {
 	client.Client
-	APIReader               client.Reader
-	Scheme                  *runtime.Scheme
-	Now                     func() time.Time
-	MaxConcurrentReconciles int
+	APIReader                client.Reader
+	Scheme                   *runtime.Scheme
+	Recorder                 events.EventRecorder
+	Now                      func() time.Time
+	MaxConcurrentReconciles  int
+	DefaultPrometheusAddress string
 }
 
 // +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;rolloutchannels,verbs=get;list;watch
@@ -58,13 +64,19 @@ type InferenceServiceReconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferenceobjectives;inferencemodelrewrites,verbs=get;list;watch
+// +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferenceobjectives,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferencemodelrewrites,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=inference.networking.k8s.io,resources=inferencepools,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=keda.sh,resources=scaledobjects,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=http.keda.sh,resources=httpscaledobjects,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways;referencegrants,verbs=get;list;watch
 // +kubebuilder:rbac:groups=modelhub.scclabs.dev,resources=modelartifacts;modelcaches,verbs=get;list;watch
@@ -89,6 +101,9 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// with default sizes that ignore the requested hardware.
 	if err := r.resolveInstanceType(ctx, &svc); err != nil {
 		r.markInstanceTypeFailed(&svc, err)
+		recordEvent(r.Recorder, &svc, corev1.EventTypeWarning, "InstanceTypeUnavailable", "ResolveInstanceType", err.Error())
+		metrics.ReconcileErrors.WithLabelValues("inferenceservice", "InstanceTypeUnavailable").Inc()
+		metrics.ObserveServiceStatus(&svc)
 		if !equalServiceStatus(origStatus, &svc.Status) {
 			return ctrl.Result{}, r.Status().Update(ctx, &svc)
 		}
@@ -103,6 +118,9 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			Type: condReady, Status: metav1.ConditionFalse, Reason: "InvalidSpec",
 			Message: err.Error(), ObservedGeneration: svc.Generation,
 		})
+		recordEvent(r.Recorder, &svc, corev1.EventTypeWarning, "InvalidSpec", "ValidateSpec", err.Error())
+		metrics.ReconcileErrors.WithLabelValues("inferenceservice", "InvalidSpec").Inc()
+		metrics.ObserveServiceStatus(&svc)
 		if !equalServiceStatus(origStatus, &svc.Status) {
 			return ctrl.Result{}, r.Status().Update(ctx, &svc)
 		}
@@ -152,6 +170,10 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	if err := r.reconcileAvailabilityAndNetwork(ctx, &svc); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	companions, err := r.reconcileCompanions(ctx, &svc)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -180,6 +202,23 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	r.updateServiceStatus(&svc, poolApplied, poolErr, cacheReady, cacheReason, cacheMsg, readyReplicas, desiredPods, billingPods, now)
+	if origStatus.Phase != svc.Status.Phase {
+		eventType := corev1.EventTypeNormal
+		if svc.Status.Phase == v1.ServicePhaseDegraded {
+			eventType = corev1.EventTypeWarning
+		}
+		recordEvent(r.Recorder, &svc, eventType, "PhaseChanged", "Reconcile",
+			fmt.Sprintf("InferenceService phase transitioned from %s to %s", origStatus.Phase, svc.Status.Phase))
+		if svc.Status.Phase == v1.ServicePhaseReady && !svc.CreationTimestamp.IsZero() {
+			engine := string(svc.Spec.Engine.Type)
+			if engine == "" {
+				engine = string(v1.EngineVLLM)
+			}
+			metrics.ColdStartDuration.WithLabelValues(svc.Namespace, engine, string(topo)).
+				Observe(now.Sub(svc.CreationTimestamp.Time).Seconds())
+		}
+	}
+	metrics.ObserveServiceStatus(&svc)
 
 	if !equalServiceStatus(origStatus, &svc.Status) {
 		if err := r.Status().Update(ctx, &svc); err != nil {
@@ -189,7 +228,11 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 	// The status already records the failure; returning it requeues with backoff.
 	if poolErr != nil {
+		metrics.ReconcileErrors.WithLabelValues("inferenceservice", "InferencePoolApplyFailed").Inc()
 		return ctrl.Result{}, fmt.Errorf("apply InferencePool %s: %w", inferpack.InferencePoolName(svc.Name), poolErr)
+	}
+	if d, ok := nextServiceCronRequeue(&svc, now); ok {
+		return ctrl.Result{RequeueAfter: d}, nil
 	}
 	return ctrl.Result{}, nil
 }
@@ -226,6 +269,8 @@ func (r *InferenceServiceReconciler) reconcileWorkloads(
 	}
 
 	var readyReplicas int32
+	var canaryReady int32
+	canaryName := svc.Name + "-canary"
 	for _, dep := range inferpack.RenderDeployments(svc, mount) {
 		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, dep); err != nil {
 			return 0, err
@@ -233,12 +278,14 @@ func (r *InferenceServiceReconciler) reconcileWorkloads(
 		var cur appsv1.Deployment
 		if err := r.Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &cur); err == nil {
 			readyReplicas += cur.Status.ReadyReplicas
+			if dep.Name == canaryName {
+				canaryReady = cur.Status.ReadyReplicas
+			}
 		}
 	}
-	if svc.Spec.Rollout == nil || svc.Spec.Rollout.Strategy != v1.RolloutCanary ||
-		svc.Spec.Rollout.CanaryWeight == 0 || svc.Spec.Rollout.Action == "rollback" {
+	if !inferpack.IsCanaryActive(svc) {
 		var canary appsv1.Deployment
-		if err := r.Get(ctx, types.NamespacedName{Name: svc.Name + "-canary", Namespace: svc.Namespace}, &canary); err == nil {
+		if err := r.Get(ctx, types.NamespacedName{Name: canaryName, Namespace: svc.Namespace}, &canary); err == nil {
 			if metav1.IsControlledBy(&canary, svc) {
 				if delErr := client.IgnoreNotFound(r.Delete(ctx, &canary)); delErr != nil {
 					return 0, delErr
@@ -247,9 +294,26 @@ func (r *InferenceServiceReconciler) reconcileWorkloads(
 		} else if !apierrors.IsNotFound(err) {
 			return 0, err
 		}
+		var canarySvc corev1.Service
+		if err := r.Get(ctx, types.NamespacedName{Name: inferpack.CanaryServiceName(svc.Name), Namespace: svc.Namespace}, &canarySvc); err == nil {
+			if metav1.IsControlledBy(&canarySvc, svc) {
+				if delErr := client.IgnoreNotFound(r.Delete(ctx, &canarySvc)); delErr != nil {
+					return 0, delErr
+				}
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return 0, err
+		}
 		svc.Status.CanaryRevision = ""
+		svc.Status.CanaryReadyReplicas = 0
 	} else {
+		if canarySvc := inferpack.RenderCanaryService(svc); canarySvc != nil {
+			if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, canarySvc); err != nil {
+				return 0, err
+			}
+		}
 		svc.Status.CanaryRevision = inferpack.RevisionHash(svc) + "-canary"
+		svc.Status.CanaryReadyReplicas = canaryReady
 	}
 	return readyReplicas, nil
 }
@@ -293,7 +357,22 @@ func (r *InferenceServiceReconciler) reconcileEPPAndAutoscaling(
 	poolApplied, poolErr = inferencePoolApplyResult(
 		applyOwned(ctx, r.Client, r.Scheme, svc, inferpack.RenderInferencePool(svc)))
 
-	if so := inferpack.RenderScaledObject(svc, svc.Name, now); so != nil {
+	if obj := inferpack.RenderInferenceObjective(svc); obj != nil {
+		if _, objErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, obj); objErr != nil {
+			return poolApplied, poolErr, objErr
+		}
+	}
+
+	promAddr := r.DefaultPrometheusAddress
+	if topo == v1.TopologyDisaggregated {
+		for _, so := range inferpack.RenderDisaggregatedScaledObjects(svc, promAddr, now) {
+			if _, kedaErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, so); kedaErr != nil {
+				return poolApplied, poolErr, kedaErr
+			}
+		}
+	}
+
+	if so := inferpack.RenderScaledObjectWithOptions(svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, promAddr, now); so != nil {
 		kedaApplied, kedaErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, so)
 		if kedaErr != nil {
 			return poolApplied, poolErr, kedaErr
@@ -306,6 +385,12 @@ func (r *InferenceServiceReconciler) reconcileEPPAndAutoscaling(
 	} else if topo == v1.TopologySingleNode {
 		if err := r.applyHPAFallback(ctx, svc, now); err != nil {
 			return poolApplied, poolErr, err
+		}
+	}
+
+	if httpSO := inferpack.RenderHTTPScaledObject(svc, svc.Name, now); httpSO != nil {
+		if _, httpErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, httpSO); httpErr != nil {
+			return poolApplied, poolErr, httpErr
 		}
 	}
 	return poolApplied, poolErr, nil
@@ -491,9 +576,14 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	case !cacheReady:
 		svc.Status.Phase = v1.ServicePhaseWarmingCache
 		svc.Status.Message = cacheMsg
+	case desiredPods == 0 && readyReplicas == 0 && svc.Spec.Autoscaling != nil:
+		svc.Status.Phase = v1.ServicePhaseScaledToZero
+		svc.Status.Message = "Scaled to zero; awaiting incoming requests"
 	case readyReplicas >= desiredPods && desiredPods > 0:
 		svc.Status.Phase = v1.ServicePhaseReady
 		svc.Status.Message = ""
+		t := metav1.NewTime(now)
+		svc.Status.LastActiveTime = &t
 	default:
 		svc.Status.Phase = v1.ServicePhaseStarting
 		svc.Status.Message = "Waiting for serving replicas"
@@ -568,6 +658,10 @@ func (r *InferenceServiceReconciler) resolveModelMount(
 		mount.MountPath = inferpack.DefaultModelMountPath
 	}
 	if svc.Spec.ModelRef.Name == "" {
+		if svc.Spec.ModelRef.StorageURI != "" && mount.PVCName == "" {
+			return modelMountResult{Mount: mount, Ready: true,
+				Message: "Remote storageUri configured via model-fetcher init container"}, nil
+		}
 		return modelMountResult{Mount: mount, Ready: true,
 			Message: "Direct PVC or container model path configured"}, nil
 	}
@@ -739,6 +833,7 @@ func equalServiceStatus(a, b *v1.InferenceServiceStatus) bool {
 		a.InferencePoolName != b.InferencePoolName ||
 		a.EPPServiceEndpoint != b.EPPServiceEndpoint ||
 		a.ReadyReplicas != b.ReadyReplicas ||
+		a.CanaryReadyReplicas != b.CanaryReadyReplicas ||
 		a.DesiredReplicas != b.DesiredReplicas ||
 		a.ActiveLoRABindings != b.ActiveLoRABindings ||
 		a.CurrentRevision != b.CurrentRevision ||
@@ -823,4 +918,76 @@ func companionSummary(names []string) string {
 		return "No companions declared"
 	}
 	return "Companions synced: " + strings.Join(names, ", ")
+}
+
+func (r *InferenceServiceReconciler) reconcileAvailabilityAndNetwork(
+	ctx context.Context,
+	svc *v1.InferenceService,
+) error {
+	desiredPDBs := inferpack.RenderPodDisruptionBudgets(svc)
+	desiredPDBNames := make(map[string]struct{}, len(desiredPDBs))
+	for _, pdb := range desiredPDBs {
+		desiredPDBNames[pdb.Name] = struct{}{}
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, pdb); err != nil {
+			return err
+		}
+	}
+	for _, role := range []string{"serving", "prefill", "decode"} {
+		name := inferpack.PDBName(svc.Name, role)
+		if _, keep := desiredPDBNames[name]; keep {
+			continue
+		}
+		var existing policyv1.PodDisruptionBudget
+		if err := r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: name}, &existing); err == nil {
+			if metav1.IsControlledBy(&existing, svc) {
+				if delErr := client.IgnoreNotFound(r.Delete(ctx, &existing)); delErr != nil {
+					return delErr
+				}
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+
+	if np := inferpack.RenderNetworkPolicy(svc); np != nil {
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, np); err != nil {
+			return err
+		}
+	} else {
+		var existing networkingv1.NetworkPolicy
+		err := r.Get(ctx, types.NamespacedName{
+			Namespace: svc.Namespace,
+			Name:      inferpack.NetworkPolicyName(svc.Name),
+		}, &existing)
+		if err == nil && metav1.IsControlledBy(&existing, svc) {
+			if delErr := client.IgnoreNotFound(r.Delete(ctx, &existing)); delErr != nil {
+				return delErr
+			}
+		} else if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func nextServiceCronRequeue(svc *v1.InferenceService, now time.Time) (time.Duration, bool) {
+	if svc.Spec.DesiredState == v1.DesiredStateStopped {
+		return 0, false
+	}
+	var best time.Duration
+	found := false
+	check := func(as *v1.AutoscalingSpec) {
+		if d, ok := inferpack.NextCronTransition(as, now); ok && (!found || d < best) {
+			best = d
+			found = true
+		}
+	}
+	check(svc.Spec.Autoscaling)
+	if svc.Spec.Topology.PrefillPool != nil {
+		check(svc.Spec.Topology.PrefillPool.Autoscaling)
+	}
+	if svc.Spec.Topology.DecodePool != nil {
+		check(svc.Spec.Topology.DecodePool.Autoscaling)
+	}
+	return best, found
 }

@@ -21,11 +21,13 @@ import "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 const (
 	fieldMetadata  = "metadata"
 	fieldName      = "name"
+	fieldKind      = "kind"
 	fieldPort      = "port"
 	fieldNamespace = "namespace"
 	fieldLabels    = "labels"
 	fieldSpec      = "spec"
 	fieldType      = "type"
+	portNameHTTP   = "http"
 )
 
 func newNamespacedUnstructured(
@@ -36,7 +38,7 @@ func newNamespacedUnstructured(
 	return &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": apiVersion,
-			"kind":       kind,
+			fieldKind:    kind,
 			fieldMetadata: map[string]any{
 				fieldName:      name,
 				fieldNamespace: namespace,

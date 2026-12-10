@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,6 +59,13 @@ func directReader(apiReader client.Reader, c client.Client) client.Reader {
 		return apiReader
 	}
 	return c
+}
+
+func recordEvent(rec events.EventRecorder, obj runtime.Object, eventType, reason, action, message string) {
+	if rec == nil || obj == nil {
+		return
+	}
+	rec.Eventf(obj, nil, eventType, reason, action, "%s", message)
 }
 
 func controllerOptions(maxConcurrent int) ctrlcontroller.Options {

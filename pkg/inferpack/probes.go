@@ -17,6 +17,9 @@ limitations under the License.
 package inferpack
 
 import (
+	"fmt"
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
@@ -25,8 +28,10 @@ import (
 
 const (
 	// engineHealthPath is served by vLLM and SGLang on DefaultServingPort.
-	// Triton serves /v2/health/ready instead and is therefore excluded.
 	engineHealthPath = "/health"
+	// tritonReadyPath and tritonLivePath are the standard Triton Inference Server health endpoints.
+	tritonReadyPath = "/v2/health/ready"
+	tritonLivePath  = "/v2/health/live"
 
 	// startupPeriodSeconds × startupFailureThreshold is the cold-start budget
 	// (10s × 200 = 2000s ≈ 33 min), covering large-model weight loading and compilation.
@@ -36,29 +41,126 @@ const (
 	readinessPeriodSeconds    = 10
 	readinessTimeoutSeconds   = 5
 	readinessFailureThreshold = 3
+
+	livenessPeriodSeconds    = 30
+	livenessTimeoutSeconds   = 10
+	livenessFailureThreshold = 6
 )
 
-// engineHTTPProbes returns the readiness and startup probes for an engine container.
-// Both are nil for engines that do not expose /health on the serving port, so the
-// container falls back to the default behaviour rather than failing on a wrong path.
-func engineHTTPProbes(svc *v1.InferenceService) (readiness, startup *corev1.Probe) {
+// ValidateProbesSpec validates optional probe overrides.
+func ValidateProbesSpec(probes *v1.InferProbesSpec) error {
+	if probes == nil {
+		return nil
+	}
+	for name, p := range map[string]*v1.InferProbeSpec{
+		"startup":   probes.Startup,
+		"readiness": probes.Readiness,
+		"liveness":  probes.Liveness,
+	} {
+		if p == nil {
+			continue
+		}
+		if p.Path != "" && (!strings.HasPrefix(p.Path, "/") || strings.ContainsAny(p.Path, "\x00\r\n ")) {
+			return fmt.Errorf("spec.engine.probes.%s.path must be a valid HTTP path starting with '/', got %q", name, p.Path)
+		}
+		if p.InitialDelaySeconds < 0 || p.PeriodSeconds < 0 || p.TimeoutSeconds < 0 || p.FailureThreshold < 0 {
+			return fmt.Errorf("spec.engine.probes.%s timing values must be non-negative", name)
+		}
+	}
+	return nil
+}
+
+// engineHTTPProbes returns the readiness, startup, and liveness probes for an engine container.
+func engineHTTPProbes(svc *v1.InferenceService) (readiness, startup, liveness *corev1.Probe) {
+	defaultReadyPath := engineHealthPath
+	defaultLivePath := engineHealthPath
 	if svc.Spec.Engine.Type == v1.EngineTriton {
-		return nil, nil
+		defaultReadyPath = tritonReadyPath
+		defaultLivePath = tritonLivePath
 	}
-	httpGet := corev1.HTTPGetAction{
-		Path: engineHealthPath,
-		Port: intstr.FromInt32(DefaultServingPort),
+
+	var overrides *v1.InferProbesSpec
+	if svc.Spec.Engine.Probes != nil {
+		overrides = svc.Spec.Engine.Probes
 	}
-	readiness = &corev1.Probe{
-		ProbeHandler:     corev1.ProbeHandler{HTTPGet: &httpGet},
-		PeriodSeconds:    readinessPeriodSeconds,
-		TimeoutSeconds:   readinessTimeoutSeconds,
-		FailureThreshold: readinessFailureThreshold,
+
+	readiness = buildHTTPProbe(
+		defaultReadyPath,
+		0, readinessPeriodSeconds, readinessTimeoutSeconds, readinessFailureThreshold,
+		probeOverride(overrides, func(p *v1.InferProbesSpec) *v1.InferProbeSpec { return p.Readiness }),
+		true,
+	)
+	startup = buildHTTPProbe(
+		defaultReadyPath,
+		0, startupPeriodSeconds, readinessTimeoutSeconds, startupFailureThreshold,
+		probeOverride(overrides, func(p *v1.InferProbesSpec) *v1.InferProbeSpec { return p.Startup }),
+		true,
+	)
+	liveness = buildHTTPProbe(
+		defaultLivePath,
+		0, livenessPeriodSeconds, livenessTimeoutSeconds, livenessFailureThreshold,
+		probeOverride(overrides, func(p *v1.InferProbesSpec) *v1.InferProbeSpec { return p.Liveness }),
+		true,
+	)
+	return readiness, startup, liveness
+}
+
+func probeOverride(
+	probes *v1.InferProbesSpec,
+	pick func(*v1.InferProbesSpec) *v1.InferProbeSpec,
+) *v1.InferProbeSpec {
+	if probes == nil {
+		return nil
 	}
-	startup = &corev1.Probe{
-		ProbeHandler:     corev1.ProbeHandler{HTTPGet: &httpGet},
-		PeriodSeconds:    startupPeriodSeconds,
-		FailureThreshold: startupFailureThreshold,
+	return pick(probes)
+}
+
+func buildHTTPProbe(
+	defaultPath string,
+	defaultDelay, defaultPeriod, defaultTimeout, defaultThreshold int32,
+	override *v1.InferProbeSpec,
+	defaultEnabled bool,
+) *corev1.Probe {
+	enabled := defaultEnabled
+	path := defaultPath
+	delay := defaultDelay
+	period := defaultPeriod
+	timeout := defaultTimeout
+	threshold := defaultThreshold
+
+	if override != nil {
+		if override.Enabled != nil {
+			enabled = *override.Enabled
+		}
+		if override.Path != "" {
+			path = override.Path
+		}
+		if override.InitialDelaySeconds > 0 {
+			delay = override.InitialDelaySeconds
+		}
+		if override.PeriodSeconds > 0 {
+			period = override.PeriodSeconds
+		}
+		if override.TimeoutSeconds > 0 {
+			timeout = override.TimeoutSeconds
+		}
+		if override.FailureThreshold > 0 {
+			threshold = override.FailureThreshold
+		}
 	}
-	return readiness, startup
+	if !enabled {
+		return nil
+	}
+	return &corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: path,
+				Port: intstr.FromInt32(DefaultServingPort),
+			},
+		},
+		InitialDelaySeconds: delay,
+		PeriodSeconds:       period,
+		TimeoutSeconds:      timeout,
+		FailureThreshold:    threshold,
+	}
 }

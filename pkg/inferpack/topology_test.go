@@ -222,6 +222,7 @@ func TestRenderLeaderWorkerSetWorkerIsRayWorker(t *testing.T) {
 	wantWorker := maps.Clone(leader)
 	delete(wantWorker, "readinessProbe")
 	delete(wantWorker, "startupProbe")
+	delete(wantWorker, "livenessProbe")
 	delete(wantWorker, "args")
 	gotWorker := maps.Clone(worker)
 	delete(gotWorker, "args")

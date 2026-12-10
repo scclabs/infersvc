@@ -116,6 +116,23 @@ var _ = BeforeSuite(func() {
 		WithValidator(&LoRABindingValidator{Reader: mgr.GetAPIReader()}).
 		Complete()).To(Succeed())
 
+	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
+		WithDefaulter(&InferenceServiceDefaulter{}).
+		WithValidator(&InferenceServiceValidator{}).
+		Complete()).To(Succeed())
+
+	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.ModelRoute{}).
+		WithValidator(&ModelRouteValidator{}).
+		Complete()).To(Succeed())
+
+	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.TokenRateLimitPolicy{}).
+		WithValidator(&TokenRateLimitPolicyValidator{}).
+		Complete()).To(Succeed())
+
+	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.RolloutChannel{}).
+		WithValidator(&RolloutChannelValidator{}).
+		Complete()).To(Succeed())
+
 	Expect((&RolloutChannelReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),

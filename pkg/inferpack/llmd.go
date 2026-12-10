@@ -44,11 +44,99 @@ func EPPServiceEndpoint(svc *v1.InferenceService) string {
 	return fmt.Sprintf("%s.%s.svc:%d", EPPName(svc.Name), svc.Namespace, DefaultEPPPort)
 }
 
+// CanaryServiceName returns the deterministic ClusterIP Service name for canary pods.
+func CanaryServiceName(svcName string) string {
+	return svcName + "-canary"
+}
+
+// InferenceObjectiveName returns the deterministic GAIE InferenceObjective name for svc.
+func InferenceObjectiveName(svcName string) string {
+	return "iobj-" + svcName
+}
+
+// RenderCanaryService builds a ClusterIP Service targeting canary pods when Canary rollout is active.
+func RenderCanaryService(svc *v1.InferenceService) *corev1.Service {
+	if !IsCanaryActive(svc) {
+		return nil
+	}
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      CanaryServiceName(svc.Name),
+			Namespace: svc.Namespace,
+			Labels:    WorkloadLabels(svc, roleCanary),
+		},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{
+				v1.LabelService: svc.Name,
+				v1.LabelRole:    roleCanary,
+			},
+			Ports: []corev1.ServicePort{{
+				Name:       portNameHTTP,
+				Port:       DefaultServingPort,
+				TargetPort: intstr.FromInt32(DefaultServingPort),
+				Protocol:   corev1.ProtocolTCP,
+			}},
+		},
+	}
+}
+
+// IsCanaryActive reports whether svc currently expects a canary workload and service.
+func IsCanaryActive(svc *v1.InferenceService) bool {
+	return svc.Spec.DesiredState != v1.DesiredStateStopped &&
+		EffectiveTopology(svc.Spec.Topology) == v1.TopologySingleNode &&
+		svc.Spec.Rollout != nil &&
+		svc.Spec.Rollout.Strategy == v1.RolloutCanary &&
+		svc.Spec.Rollout.CanaryWeight > 0 &&
+		svc.Spec.Rollout.Action != "rollback" &&
+		svc.Spec.Rollout.Action != "promote"
+}
+
+// RenderInferenceObjective emits a GAIE InferenceObjective when TTFT or TPOT SLO targets are set.
+func RenderInferenceObjective(svc *v1.InferenceService) *unstructured.Unstructured {
+	if svc.Spec.DesiredState == v1.DesiredStateStopped {
+		return nil
+	}
+	rc := svc.Spec.RoutingAndCache
+	if rc.TargetTTFTMilliseconds <= 0 && rc.TargetTPOTMilliseconds <= 0 {
+		return nil
+	}
+	priority := int64(0)
+	switch svc.Spec.PoolMode {
+	case v1.PoolModeDedicatedTenant:
+		priority = 100
+	case v1.PoolModePublicMaaS:
+		priority = 50
+	}
+	specMap := map[string]any{
+		"poolRef": map[string]any{
+			fieldName: InferencePoolName(svc.Name),
+		},
+		"priority": priority,
+	}
+	ann := map[string]string{}
+	if rc.TargetTTFTMilliseconds > 0 {
+		ann["infer.scclabs.dev/target-ttft-ms"] = fmt.Sprintf("%d", rc.TargetTTFTMilliseconds)
+	}
+	if rc.TargetTPOTMilliseconds > 0 {
+		ann["infer.scclabs.dev/target-tpot-ms"] = fmt.Sprintf("%d", rc.TargetTPOTMilliseconds)
+	}
+	u := newNamespacedUnstructured(
+		"inference.networking.x-k8s.io/v1alpha2",
+		"InferenceObjective",
+		InferenceObjectiveName(svc.Name),
+		svc.Namespace,
+		WorkloadLabels(svc, roleServing),
+		specMap,
+	)
+	u.SetAnnotations(ann)
+	return u
+}
+
 // RenderServingService builds the ClusterIP Service targeting primary serving pods.
 func RenderServingService(svc *v1.InferenceService) *corev1.Service {
 	ports := make([]corev1.ServicePort, 0, 1+len(svc.Spec.ExtraPorts))
 	ports = append(ports, corev1.ServicePort{
-		Name:       "http",
+		Name:       portNameHTTP,
 		Port:       DefaultServingPort,
 		TargetPort: intstr.FromInt32(DefaultServingPort),
 		Protocol:   corev1.ProtocolTCP,
@@ -183,7 +271,7 @@ func RenderEPPDeployment(svc *v1.InferenceService) *appsv1.Deployment {
 						SecurityContext: &corev1.SecurityContext{
 							AllowPrivilegeEscalation: new(false),
 							ReadOnlyRootFilesystem:   new(true),
-							Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+							Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
 						},
 						Args: []string{
 							"--pool-name=" + InferencePoolName(svc.Name),
@@ -257,7 +345,7 @@ func RenderInferencePool(svc *v1.InferenceService) *unstructured.Unstructured {
 			},
 			"endpointPickerRef": map[string]any{
 				fieldName: EPPName(svc.Name),
-				"kind":    "Service",
+				fieldKind: "Service",
 				fieldPort: map[string]any{
 					"number": int64(DefaultEPPPort),
 				},

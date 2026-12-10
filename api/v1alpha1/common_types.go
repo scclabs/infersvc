@@ -102,6 +102,17 @@ type ModelRef struct {
 	// MountPath overrides the default /models mount path inside engine containers.
 	// +optional
 	MountPath string `json:"mountPath,omitempty"`
+	// StorageURI specifies a remote model source (e.g. s3://..., hf://..., gs://...)
+	// fetched by an init container when neither ModelHub name nor pvcName is set.
+	// +optional
+	StorageURI string `json:"storageUri,omitempty"`
+	// CredentialsSecretRef names a Secret in the same namespace whose keys are
+	// injected as environment variables into the model-fetcher init container.
+	// +optional
+	CredentialsSecretRef string `json:"credentialsSecretRef,omitempty"`
+	// FetcherImage overrides the default model-fetcher init container image.
+	// +optional
+	FetcherImage string `json:"fetcherImage,omitempty"`
 }
 
 // RDMAMode values select how worker Pods attach the RDMA fabric. The names

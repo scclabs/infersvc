@@ -95,7 +95,81 @@ const (
 	ServicePhaseUpdating     ServicePhase = "Updating"
 	ServicePhaseDegraded     ServicePhase = "Degraded"
 	ServicePhaseStopped      ServicePhase = "Stopped"
+	ServicePhaseScaledToZero ServicePhase = "ScaledToZero"
 )
+
+// InferProbeSpec configures one HTTP health probe for the engine container.
+type InferProbeSpec struct {
+	// Enabled toggles this probe. When omitted, defaults depend on probe type.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+	// Path overrides the default HTTP health endpoint path.
+	// +optional
+	Path string `json:"path,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	InitialDelaySeconds int32 `json:"initialDelaySeconds,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	PeriodSeconds int32 `json:"periodSeconds,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	FailureThreshold int32 `json:"failureThreshold,omitempty"`
+}
+
+// InferProbesSpec groups startup, readiness, and liveness probe overrides.
+type InferProbesSpec struct {
+	// +optional
+	Startup *InferProbeSpec `json:"startup,omitempty"`
+	// +optional
+	Readiness *InferProbeSpec `json:"readiness,omitempty"`
+	// +optional
+	Liveness *InferProbeSpec `json:"liveness,omitempty"`
+}
+
+// InferPDBSpec configures a PodDisruptionBudget for serving workloads.
+type InferPDBSpec struct {
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// MinAvailable accepts an integer or percentage string (e.g. "1" or "50%").
+	// Mutually exclusive with MaxUnavailable.
+	// +optional
+	MinAvailable string `json:"minAvailable,omitempty"`
+	// MaxUnavailable accepts an integer or percentage string (e.g. "1" or "25%").
+	// Mutually exclusive with MinAvailable.
+	// +optional
+	MaxUnavailable string `json:"maxUnavailable,omitempty"`
+}
+
+// InferAvailabilitySpec configures PodDisruptionBudget and graceful shutdown behavior.
+type InferAvailabilitySpec struct {
+	// +optional
+	PDB *InferPDBSpec `json:"pdb,omitempty"`
+	// TerminationGracePeriodSeconds overrides Pod terminationGracePeriodSeconds (default 120).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
+	// PreStopSleepSeconds injects a preStop sleep hook before SIGTERM (default 15 when >0).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	PreStopSleepSeconds *int32 `json:"preStopSleepSeconds,omitempty"`
+}
+
+// InferNetworkPolicySpec controls automatic NetworkPolicy generation for tenant isolation.
+type InferNetworkPolicySpec struct {
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// AllowedIngressNamespaces lists namespaces permitted to reach the serving port
+	// (in addition to the service's own namespace).
+	// +optional
+	AllowedIngressNamespaces []string `json:"allowedIngressNamespaces,omitempty"`
+	// MonitoringNamespace permits Prometheus scraping on the serving port from this namespace.
+	// +optional
+	MonitoringNamespace string `json:"monitoringNamespace,omitempty"`
+}
 
 // InferEngineSpec configures the model serving engine container.
 type InferEngineSpec struct {
@@ -114,6 +188,9 @@ type InferEngineSpec struct {
 	Env []corev1.EnvVar `json:"env,omitempty"`
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+	// Probes customizes startup, readiness, and liveness probes for the engine container.
+	// +optional
+	Probes *InferProbesSpec `json:"probes,omitempty"`
 }
 
 // InferDisaggRoleSpec configures prefill or decode pools for Disaggregated topology.
@@ -132,6 +209,9 @@ type InferDisaggRoleSpec struct {
 	PipelineParallelSize int32 `json:"pipelineParallelSize,omitempty"`
 	// +optional
 	ResourcesPerWorker WorkerResources `json:"resourcesPerWorker,omitempty"`
+	// Autoscaling configures independent scaling for this prefill/decode pool.
+	// +optional
+	Autoscaling *AutoscalingSpec `json:"autoscaling,omitempty"`
 }
 
 // InferTopologySpec declares single-node, multi-node LWS, or P/D-disaggregated topology.
@@ -226,6 +306,21 @@ type AutoscalingSpec struct {
 	StabilizationWindowSeconds int32 `json:"stabilizationWindowSeconds,omitempty"`
 	// +optional
 	CronSchedules []InferCronSchedule `json:"cronSchedules,omitempty"`
+	// PrometheusAddress overrides the cluster default Prometheus URL used by KEDA triggers.
+	// +optional
+	PrometheusAddress string `json:"prometheusAddress,omitempty"`
+	// CustomMetricQueries overrides default PromQL queries keyed by "queueDepth" or "kvCache".
+	// +optional
+	CustomMetricQueries map[string]string `json:"customMetricQueries,omitempty"`
+	// IdleTimeoutSeconds scales the workload to zero after this many seconds of inactivity
+	// when minReplicas is 0.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	IdleTimeoutSeconds int32 `json:"idleTimeoutSeconds,omitempty"`
+	// ScaleToZeroActivatorService names the activator Service that buffers requests while
+	// waking a scaled-to-zero InferenceService.
+	// +optional
+	ScaleToZeroActivatorService string `json:"scaleToZeroActivatorService,omitempty"`
 }
 
 // RolloutSpec configures staged deployment updates or canary splits.
@@ -282,6 +377,16 @@ type InferRoutingSpec struct {
 	GatewayRef *ObjectRef `json:"gatewayRef,omitempty"`
 	// +optional
 	Pricing *ModelPricingSpec `json:"pricing,omitempty"`
+	// Hostnames optionally restricts the companion HTTPRoute to these hostnames.
+	// +optional
+	Hostnames []string `json:"hostnames,omitempty"`
+	// BackendKind selects whether the companion ModelRoute targets InferencePool (default) or Service.
+	// +optional
+	BackendKind RouteBackendKind `json:"backendKind,omitempty"`
+	// RequestTimeoutSeconds sets Gateway API HTTPRoute request timeout (in seconds).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RequestTimeoutSeconds int32 `json:"requestTimeoutSeconds,omitempty"`
 }
 
 // InferRateLimitSpec optionally projects a TokenRateLimitPolicy companion for
@@ -378,6 +483,16 @@ type InferenceServiceSpec struct {
 	// Scheduling constrains where serving, prefill, and decode workers run.
 	// +optional
 	Scheduling InferSchedulingSpec `json:"scheduling,omitempty"`
+	// Availability configures PodDisruptionBudget and graceful shutdown behavior.
+	// +optional
+	Availability *InferAvailabilitySpec `json:"availability,omitempty"`
+	// NetworkPolicy optionally renders a NetworkPolicy restricting access to serving and internal ports.
+	// +optional
+	NetworkPolicy *InferNetworkPolicySpec `json:"networkPolicy,omitempty"`
+	// FallbackServiceRef optionally names a backup InferenceService for Spot preemption
+	// or degraded fallback, projected into the companion ModelRoute.
+	// +optional
+	FallbackServiceRef *ObjectRef `json:"fallbackServiceRef,omitempty"`
 }
 
 // InferSchedulingSpec places workers on matching nodes. A configured
@@ -388,24 +503,37 @@ type InferSchedulingSpec struct {
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+	// +optional
+	Affinity *corev1.Affinity `json:"affinity,omitempty"`
+	// +optional
+	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
+	// +optional
+	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
+	// SpreadAcrossZones automatically adds a zone-level TopologySpreadConstraint when true.
+	// +optional
+	SpreadAcrossZones bool `json:"spreadAcrossZones,omitempty"`
 }
 
 // InferenceServiceStatus reports observed compilation, llm-d endpoints, and billing segments.
 type InferenceServiceStatus struct {
-	Phase              ServicePhase     `json:"phase,omitempty"`
-	Message            string           `json:"message,omitempty"`
-	ObservedGeneration int64            `json:"observedGeneration,omitempty"`
-	ActiveModelDigest  string           `json:"activeModelDigest,omitempty"`
-	InstanceType       string           `json:"instanceType,omitempty"`
-	BoundModelCache    string           `json:"boundModelCache,omitempty"`
-	InferencePoolName  string           `json:"inferencePoolName,omitempty"`
-	EPPServiceEndpoint string           `json:"eppServiceEndpoint,omitempty"`
-	ReadyReplicas      int32            `json:"readyReplicas,omitempty"`
-	DesiredReplicas    int32            `json:"desiredReplicas,omitempty"`
-	ActiveLoRABindings int32            `json:"activeLoRABindings,omitempty"`
-	CurrentRevision    string           `json:"currentRevision,omitempty"`
-	CanaryRevision     string           `json:"canaryRevision,omitempty"`
-	Segments           []BillingSegment `json:"segments,omitempty"`
+	Phase               ServicePhase     `json:"phase,omitempty"`
+	Message             string           `json:"message,omitempty"`
+	ObservedGeneration  int64            `json:"observedGeneration,omitempty"`
+	ActiveModelDigest   string           `json:"activeModelDigest,omitempty"`
+	InstanceType        string           `json:"instanceType,omitempty"`
+	BoundModelCache     string           `json:"boundModelCache,omitempty"`
+	InferencePoolName   string           `json:"inferencePoolName,omitempty"`
+	EPPServiceEndpoint  string           `json:"eppServiceEndpoint,omitempty"`
+	ReadyReplicas       int32            `json:"readyReplicas,omitempty"`
+	CanaryReadyReplicas int32            `json:"canaryReadyReplicas,omitempty"`
+	DesiredReplicas     int32            `json:"desiredReplicas,omitempty"`
+	ActiveLoRABindings  int32            `json:"activeLoRABindings,omitempty"`
+	CurrentRevision     string           `json:"currentRevision,omitempty"`
+	CanaryRevision      string           `json:"canaryRevision,omitempty"`
+	LastActiveTime      *metav1.Time     `json:"lastActiveTime,omitempty"`
+	Segments            []BillingSegment `json:"segments,omitempty"`
 	// BillingTotals accumulates the segments trimmed from Segments by the
 	// 64-segment cap, so no billed time is lost from the CR.
 	// +optional

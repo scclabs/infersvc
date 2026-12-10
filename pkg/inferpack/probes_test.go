@@ -92,12 +92,18 @@ func TestEngineProbesByEngineType(t *testing.T) {
 		assertEngineHTTPProbes(t, "engine="+string(engine), c.ReadinessProbe, c.StartupProbe)
 	}
 
-	// Triton serves /v2/health/ready rather than /health, so no HTTP probe is rendered.
+	// Triton serves /v2/health/ready and /v2/health/live on the serving port.
 	svc := baseService()
 	svc.Spec.Engine.Type = v1.EngineTriton
 	c := RenderDeployments(svc, ModelMountSpec{})[0].Spec.Template.Spec.Containers[0]
-	if c.ReadinessProbe != nil || c.StartupProbe != nil {
-		t.Errorf("triton probes = %+v / %+v, want none", c.ReadinessProbe, c.StartupProbe)
+	if c.ReadinessProbe == nil || c.ReadinessProbe.HTTPGet == nil || c.ReadinessProbe.HTTPGet.Path != "/v2/health/ready" {
+		t.Errorf("triton readinessProbe = %+v, want /v2/health/ready", c.ReadinessProbe)
+	}
+	if c.StartupProbe == nil || c.StartupProbe.HTTPGet == nil || c.StartupProbe.HTTPGet.Path != "/v2/health/ready" {
+		t.Errorf("triton startupProbe = %+v, want /v2/health/ready", c.StartupProbe)
+	}
+	if c.LivenessProbe == nil || c.LivenessProbe.HTTPGet == nil || c.LivenessProbe.HTTPGet.Path != "/v2/health/live" {
+		t.Errorf("triton livenessProbe = %+v, want /v2/health/live", c.LivenessProbe)
 	}
 }
 

@@ -29,9 +29,43 @@ import (
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
+// DefaultRequestTimeoutSeconds is the default Gateway API HTTPRoute request timeout
+// suited for streaming LLM inference responses.
+const DefaultRequestTimeoutSeconds = int32(300)
+
 // HTTPRouteName returns the deterministic Gateway API HTTPRoute name for a ModelRoute.
 func HTTPRouteName(routeName string) string {
 	return "mroute-" + routeName
+}
+
+// ValidateModelRoute checks semantic validity of a ModelRoute spec.
+func ValidateModelRoute(route *v1.ModelRoute) error {
+	if strings.TrimSpace(route.Spec.ModelName) == "" {
+		return fmt.Errorf("spec.modelName must not be empty")
+	}
+	if len(route.Spec.Backends) == 0 {
+		return fmt.Errorf("spec.backends must define at least one backend")
+	}
+	var totalWeight int64
+	for i, b := range route.Spec.Backends {
+		if strings.TrimSpace(b.ServiceRef.Name) == "" {
+			return fmt.Errorf("spec.backends[%d].serviceRef.name must not be empty", i)
+		}
+		if b.Weight < 0 {
+			return fmt.Errorf("spec.backends[%d].weight must be non-negative", i)
+		}
+		if b.BackendKind != "" && b.BackendKind != v1.RouteBackendInferencePool && b.BackendKind != v1.RouteBackendService {
+			return fmt.Errorf("spec.backends[%d].backendKind %q is invalid", i, b.BackendKind)
+		}
+		totalWeight += int64(b.Weight)
+	}
+	if totalWeight == 0 {
+		return fmt.Errorf("spec.backends total weight must be greater than 0")
+	}
+	if route.Spec.RequestTimeoutSeconds < 0 || route.Spec.BackendRequestTimeoutSeconds < 0 {
+		return fmt.Errorf("timeout seconds must be non-negative")
+	}
+	return nil
 }
 
 // RenderHTTPRoute compiles a ModelRoute into a Gateway API v1 HTTPRoute unstructured object.
@@ -51,24 +85,84 @@ func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
 		if ns == "" {
 			ns = route.Namespace
 		}
-		backendRefs = append(backendRefs, map[string]any{
-			fieldName:      b.ServiceRef.Name,
-			fieldNamespace: ns,
-			fieldPort:      int64(DefaultServingPort),
-			"weight":       int64(b.Weight),
-		})
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(b.ServiceRef.Name, ns, b.BackendKind, b.Weight))
 	}
 	if fb := route.Spec.FallbackServiceRef; fb != nil && fb.Name != "" {
 		ns := fb.Namespace
 		if ns == "" {
 			ns = route.Namespace
 		}
-		backendRefs = append(backendRefs, map[string]any{
-			fieldName:      fb.Name,
-			fieldNamespace: ns,
-			fieldPort:      int64(DefaultServingPort),
-			"weight":       int64(1),
-		})
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, v1.RouteBackendInferencePool, 1))
+	}
+
+	rule := map[string]any{
+		"matches": []any{map[string]any{
+			"path": map[string]any{fieldType: "PathPrefix", "value": "/v1"},
+			"headers": []any{map[string]any{
+				fieldName: "x-infersvc-model",
+				"value":   route.Spec.ModelName,
+			}},
+		}},
+		"backendRefs": backendRefs,
+	}
+
+	reqTimeout := route.Spec.RequestTimeoutSeconds
+	if reqTimeout == 0 {
+		reqTimeout = DefaultRequestTimeoutSeconds
+	}
+	timeouts := map[string]any{
+		"request": fmt.Sprintf("%ds", reqTimeout),
+	}
+	if route.Spec.BackendRequestTimeoutSeconds > 0 {
+		timeouts["backendRequest"] = fmt.Sprintf("%ds", route.Spec.BackendRequestTimeoutSeconds)
+	}
+	rule["timeouts"] = timeouts
+
+	if cors := route.Spec.CORS; cors != nil {
+		corsMap := map[string]any{}
+		if len(cors.AllowOrigins) > 0 {
+			origins := make([]any, len(cors.AllowOrigins))
+			for i, o := range cors.AllowOrigins {
+				origins[i] = o
+			}
+			corsMap["allowOrigins"] = origins
+		}
+		if len(cors.AllowMethods) > 0 {
+			methods := make([]any, len(cors.AllowMethods))
+			for i, m := range cors.AllowMethods {
+				methods[i] = m
+			}
+			corsMap["allowMethods"] = methods
+		}
+		if len(cors.AllowHeaders) > 0 {
+			headers := make([]any, len(cors.AllowHeaders))
+			for i, h := range cors.AllowHeaders {
+				headers[i] = h
+			}
+			corsMap["allowHeaders"] = headers
+		}
+		if cors.MaxAgeSeconds > 0 {
+			corsMap["maxAge"] = int64(cors.MaxAgeSeconds)
+		}
+		rule["filters"] = []any{map[string]any{
+			fieldType: "CORS",
+			"cors":    corsMap,
+		}}
+	}
+
+	specMap := map[string]any{
+		"parentRefs": []any{map[string]any{
+			fieldName:      gwName,
+			fieldNamespace: gwNS,
+		}},
+		"rules": []any{rule},
+	}
+	if len(route.Spec.Hostnames) > 0 {
+		hosts := make([]any, len(route.Spec.Hostnames))
+		for i, h := range route.Spec.Hostnames {
+			hosts[i] = h
+		}
+		specMap["hostnames"] = hosts
 	}
 
 	return newNamespacedUnstructured(
@@ -80,23 +174,27 @@ func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
 			v1.LabelManagedBy:               v1.ManagedBy,
 			"infer.scclabs.dev/model-route": route.Name,
 		},
-		map[string]any{
-			"parentRefs": []any{map[string]any{
-				fieldName:      gwName,
-				fieldNamespace: gwNS,
-			}},
-			"rules": []any{map[string]any{
-				"matches": []any{map[string]any{
-					"path": map[string]any{fieldType: "PathPrefix", "value": "/v1"},
-					"headers": []any{map[string]any{
-						fieldName: "x-infersvc-model",
-						"value":   route.Spec.ModelName,
-					}},
-				}},
-				"backendRefs": backendRefs,
-			}},
-		},
+		specMap,
 	)
+}
+
+func renderHTTPRouteBackendRef(svcName, ns string, kind v1.RouteBackendKind, weight int32) map[string]any {
+	if kind == v1.RouteBackendService {
+		return map[string]any{
+			fieldName:      svcName,
+			fieldNamespace: ns,
+			fieldPort:      int64(DefaultServingPort),
+			"weight":       int64(weight),
+		}
+	}
+	return map[string]any{
+		"group":        InferencePoolGroup,
+		fieldKind:      "InferencePool",
+		fieldName:      InferencePoolName(svcName),
+		fieldNamespace: ns,
+		fieldPort:      int64(DefaultServingPort),
+		"weight":       int64(weight),
+	}
 }
 
 // RateLimitConfigMapName returns the deterministic ConfigMap name for a TokenRateLimitPolicy.

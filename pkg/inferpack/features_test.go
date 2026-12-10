@@ -1,0 +1,357 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package inferpack
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+)
+
+func TestF1PDBAndGracefulShutdown(t *testing.T) {
+	svc := baseService()
+	grace := int64(180)
+	preStop := int32(20)
+	svc.Spec.Availability = &v1.InferAvailabilitySpec{
+		PDB: &v1.InferPDBSpec{
+			Enabled:      true,
+			MinAvailable: "50%",
+		},
+		TerminationGracePeriodSeconds: &grace,
+		PreStopSleepSeconds:           &preStop,
+	}
+
+	pdbs := RenderPodDisruptionBudgets(svc)
+	if len(pdbs) != 1 {
+		t.Fatalf("pdbs len = %d, want 1", len(pdbs))
+	}
+	if pdbs[0].Name != svc.Name+"-pdb" || pdbs[0].Spec.MinAvailable.String() != "50%" {
+		t.Errorf("unexpected pdb: %+v", pdbs[0])
+	}
+
+	dep := RenderDeployments(svc, ModelMountSpec{})[0]
+	if dep.Spec.Template.Spec.TerminationGracePeriodSeconds == nil ||
+		*dep.Spec.Template.Spec.TerminationGracePeriodSeconds != 180 {
+		t.Errorf("terminationGracePeriodSeconds = %v, want 180", dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
+	}
+	lc := dep.Spec.Template.Spec.Containers[0].Lifecycle
+	if lc == nil || lc.PreStop == nil || lc.PreStop.Exec == nil ||
+		!slices.Equal(lc.PreStop.Exec.Command, []string{"/bin/sh", "-c", "sleep 20"}) {
+		t.Errorf("preStop = %+v, want sleep 20", lc)
+	}
+
+	// Disaggregated creates separate PDBs for prefill and decode.
+	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
+	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 2}
+	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 2}
+	if got := RenderPodDisruptionBudgets(svc); len(got) != 2 {
+		t.Errorf("disaggregated pdbs = %d, want 2", len(got))
+	}
+
+	// Invalid PDB with both minAvailable and maxUnavailable.
+	if err := ValidatePDBSpec(&v1.InferPDBSpec{Enabled: true, MinAvailable: "1", MaxUnavailable: "1"}); err == nil {
+		t.Errorf("expected error when both minAvailable and maxUnavailable are set")
+	}
+}
+
+func TestF2CustomProbesAndValidation(t *testing.T) {
+	svc := baseService()
+	disabled := false
+	svc.Spec.Engine.Probes = &v1.InferProbesSpec{
+		Startup:  &v1.InferProbeSpec{Path: "/ready", PeriodSeconds: 5, FailureThreshold: 60},
+		Liveness: &v1.InferProbeSpec{Enabled: &disabled},
+	}
+	c := RenderDeployments(svc, ModelMountSpec{})[0].Spec.Template.Spec.Containers[0]
+	if c.StartupProbe == nil || c.StartupProbe.HTTPGet.Path != "/ready" || c.StartupProbe.FailureThreshold != 60 {
+		t.Errorf("unexpected custom startupProbe: %+v", c.StartupProbe)
+	}
+	if c.LivenessProbe != nil {
+		t.Errorf("expected livenessProbe to be disabled, got %+v", c.LivenessProbe)
+	}
+	if err := ValidateProbesSpec(&v1.InferProbesSpec{Startup: &v1.InferProbeSpec{Path: "no-slash"}}); err == nil {
+		t.Errorf("expected error for probe path missing leading slash")
+	}
+}
+
+func TestF3AdvancedScheduling(t *testing.T) {
+	svc := baseService()
+	rc := "nvidia"
+	svc.Spec.Scheduling = v1.InferSchedulingSpec{
+		PriorityClassName: "infer-high",
+		RuntimeClassName:  &rc,
+		SpreadAcrossZones: true,
+		Affinity: &corev1.Affinity{
+			NodeAffinity: &corev1.NodeAffinity{},
+		},
+	}
+	podSpec := RenderDeployments(svc, ModelMountSpec{})[0].Spec.Template.Spec
+	if podSpec.PriorityClassName != "infer-high" {
+		t.Errorf("priorityClassName = %q, want infer-high", podSpec.PriorityClassName)
+	}
+	if podSpec.RuntimeClassName == nil || *podSpec.RuntimeClassName != "nvidia" {
+		t.Errorf("runtimeClassName = %v, want nvidia", podSpec.RuntimeClassName)
+	}
+	if podSpec.Affinity == nil || podSpec.Affinity.NodeAffinity == nil {
+		t.Errorf("affinity not propagated")
+	}
+	if len(podSpec.TopologySpreadConstraints) != 1 ||
+		podSpec.TopologySpreadConstraints[0].TopologyKey != corev1.LabelTopologyZone {
+		t.Errorf("topologySpreadConstraints = %+v, want zone spread", podSpec.TopologySpreadConstraints)
+	}
+}
+
+func TestF5AutoscalingPrometheusAndCronTransition(t *testing.T) {
+	svc := baseService()
+	svc.Spec.Engine.Type = v1.EngineSGLang
+	svc.Spec.Autoscaling = &v1.AutoscalingSpec{
+		MaxReplicas:                    6,
+		ScaleUpQueueDepthThreshold:     10,
+		ScaleUpKVCacheThresholdPercent: 80,
+		PrometheusAddress:              "http://vmselect.mon.svc:8481/select/0/prometheus",
+		CronSchedules: []v1.InferCronSchedule{
+			{Name: "peak", StartHourUTC: 9, EndHourUTC: 18},
+		},
+	}
+	now := time.Date(2026, 6, 1, 8, 15, 0, 0, time.UTC)
+	so := RenderScaledObjectWithOptions(svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, DefaultPrometheusAddress, now)
+	if so == nil {
+		t.Fatalf("expected ScaledObject")
+	}
+	triggers, _, _ := unstructured.NestedSlice(so.Object, "spec", "triggers")
+	if len(triggers) != 2 {
+		t.Fatalf("triggers = %d, want 2", len(triggers))
+	}
+	t0 := triggers[0].(map[string]any)["metadata"].(map[string]any)
+	if t0["serverAddress"] != "http://vmselect.mon.svc:8481/select/0/prometheus" {
+		t.Errorf("serverAddress = %v", t0["serverAddress"])
+	}
+	t1 := triggers[1].(map[string]any)["metadata"].(map[string]any)
+	if !strings.Contains(t1["query"].(string), "sglang:token_usage") {
+		t.Errorf("sglang kv query = %v", t1["query"])
+	}
+
+	d, ok := NextCronTransition(svc.Spec.Autoscaling, now)
+	if !ok || d != 45*time.Minute {
+		t.Errorf("NextCronTransition = (%v, %v), want (45m, true)", d, ok)
+	}
+}
+
+func TestF6ModelRouteInferencePoolAndObjective(t *testing.T) {
+	route := &v1.ModelRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "qwen", Namespace: "ai"},
+		Spec: v1.ModelRouteSpec{
+			ModelName:                    "Qwen/Qwen3-32B",
+			Hostnames:                    []string{"api.example.com"},
+			RequestTimeoutSeconds:        600,
+			BackendRequestTimeoutSeconds: 300,
+			CORS: &v1.RouteCORSSpec{
+				AllowOrigins:  []string{"*"},
+				AllowMethods:  []string{"POST", "OPTIONS"},
+				MaxAgeSeconds: 3600,
+			},
+			Backends: []v1.RouteBackend{
+				{ServiceRef: v1.ObjectRef{Name: "qwen-svc"}, Weight: 90},
+				{ServiceRef: v1.ObjectRef{Name: "qwen-svc-canary"}, BackendKind: v1.RouteBackendService, Weight: 10},
+			},
+		},
+	}
+	if err := ValidateModelRoute(route); err != nil {
+		t.Fatalf("ValidateModelRoute unexpected error: %v", err)
+	}
+	hr := RenderHTTPRoute(route)
+	hosts, _, _ := unstructured.NestedStringSlice(hr.Object, "spec", "hostnames")
+	if !slices.Equal(hosts, []string{"api.example.com"}) {
+		t.Errorf("hostnames = %v", hosts)
+	}
+	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
+	rule0 := rules[0].(map[string]any)
+	brefs := rule0["backendRefs"].([]any)
+	b0 := brefs[0].(map[string]any)
+	if b0["kind"] != "InferencePool" || b0["name"] != "ipool-qwen-svc" {
+		t.Errorf("backend 0 = %+v, want InferencePool ipool-qwen-svc", b0)
+	}
+	b1 := brefs[1].(map[string]any)
+	if b1["name"] != "qwen-svc-canary" || b1["kind"] != nil {
+		t.Errorf("backend 1 = %+v, want Service qwen-svc-canary", b1)
+	}
+	timeouts := rule0["timeouts"].(map[string]any)
+	if timeouts["request"] != "600s" || timeouts["backendRequest"] != "300s" {
+		t.Errorf("timeouts = %+v", timeouts)
+	}
+
+	// InferenceObjective from TTFT/TPOT targets.
+	svc := baseService()
+	svc.Spec.RoutingAndCache.TargetTTFTMilliseconds = 250
+	svc.Spec.RoutingAndCache.TargetTPOTMilliseconds = 30
+	obj := RenderInferenceObjective(svc)
+	if obj == nil || obj.GetKind() != "InferenceObjective" || obj.GetName() != "iobj-"+svc.Name {
+		t.Fatalf("unexpected InferenceObjective: %+v", obj)
+	}
+}
+
+func TestF8CanaryServiceAndCompanionSplit(t *testing.T) {
+	svc := baseService()
+	svc.Spec.Routing = &v1.InferRoutingSpec{ModelName: "Qwen/Qwen3-32B"}
+	svc.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 20}
+	svc.Status.CanaryReadyReplicas = 1
+
+	canarySvc := RenderCanaryService(svc)
+	if canarySvc == nil || canarySvc.Name != svc.Name+"-canary" {
+		t.Fatalf("unexpected canary service: %+v", canarySvc)
+	}
+
+	mroute := RenderModelRoute(svc)
+	if mroute == nil || len(mroute.Spec.Backends) != 2 {
+		t.Fatalf("expected 2 backends in companion ModelRoute, got %+v", mroute)
+	}
+	if mroute.Spec.Backends[0].Weight != 80 || mroute.Spec.Backends[1].Weight != 20 ||
+		mroute.Spec.Backends[1].ServiceRef.Name != svc.Name+"-canary" {
+		t.Errorf("unexpected canary split: %+v", mroute.Spec.Backends)
+	}
+}
+
+func TestF9NetworkPolicy(t *testing.T) {
+	svc := multiNodeService()
+	svc.Spec.NetworkPolicy = &v1.InferNetworkPolicySpec{
+		Enabled:                  true,
+		AllowedIngressNamespaces: []string{"infer-gateway"},
+		MonitoringNamespace:      "mon",
+	}
+	np := RenderNetworkPolicy(svc)
+	if np == nil || np.Name != svc.Name+"-netpol" {
+		t.Fatalf("unexpected NetworkPolicy: %+v", np)
+	}
+	if len(np.Spec.Ingress) != 2 {
+		t.Fatalf("ingress rules = %d, want 2", len(np.Spec.Ingress))
+	}
+	if len(np.Spec.Ingress[0].Ports) < 3 {
+		t.Errorf("expected serving + ray + sglang ports for MultiNode, got %+v", np.Spec.Ingress[0].Ports)
+	}
+	if len(np.Spec.Ingress[1].From) != 2 {
+		t.Errorf("expected 2 external namespace peers, got %+v", np.Spec.Ingress[1].From)
+	}
+}
+
+func TestF10ScaleToZeroHTTPScaledObjectAndActivator(t *testing.T) {
+	svc := baseService()
+	zero := int32(0)
+	svc.Spec.Autoscaling = &v1.AutoscalingSpec{
+		MinReplicas:        &zero,
+		MaxReplicas:        4,
+		IdleTimeoutSeconds: 300,
+	}
+	httpSO := RenderHTTPScaledObject(svc, svc.Name, time.Now())
+	if httpSO == nil || httpSO.GetKind() != "HTTPScaledObject" {
+		t.Fatalf("expected HTTPScaledObject, got %+v", httpSO)
+	}
+
+	// Activator routing when ScaledToZero.
+	svc.Spec.Autoscaling.ScaleToZeroActivatorService = "infersvc-activator"
+	svc.Spec.Routing = &v1.InferRoutingSpec{ModelName: "Qwen/Qwen3-32B"}
+	svc.Status.Phase = v1.ServicePhaseScaledToZero
+	mroute := RenderModelRoute(svc)
+	if len(mroute.Spec.Backends) != 1 || mroute.Spec.Backends[0].ServiceRef.Name != "infersvc-activator" {
+		t.Errorf("expected activator backend, got %+v", mroute.Spec.Backends)
+	}
+}
+
+func TestF11SGLangMultiNodeAndDisaggregatedAutoscaling(t *testing.T) {
+	svc := multiNodeService()
+	svc.Spec.Engine.Type = v1.EngineSGLang
+	lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
+	leaderArgs := containerArgs(t, lwsContainers(t, lws, "leaderTemplate")[0])
+	workerArgs := containerArgs(t, lwsContainers(t, lws, "workerTemplate")[0])
+	for name, args := range map[string][]string{"leader": leaderArgs, "worker": workerArgs} {
+		joined := strings.Join(args, " ")
+		for _, want := range []string{"--dist-init-addr=$(LWS_LEADER_ADDRESS):20000", "--nnodes=$(LWS_GROUP_SIZE)", "--node-rank=$(LWS_WORKER_INDEX)"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("sglang %s args missing %q: %s", name, want, joined)
+			}
+		}
+	}
+
+	disagg := baseService()
+	disagg.Spec.Topology.Mode = v1.TopologyDisaggregated
+	disagg.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
+		Replicas: 1,
+		Autoscaling: &v1.AutoscalingSpec{
+			MaxReplicas:                4,
+			ScaleUpQueueDepthThreshold: 8,
+		},
+	}
+	disagg.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
+		Replicas: 2,
+		Autoscaling: &v1.AutoscalingSpec{
+			MaxReplicas:                    8,
+			ScaleUpKVCacheThresholdPercent: 85,
+		},
+	}
+	sos := RenderDisaggregatedScaledObjects(disagg, DefaultPrometheusAddress, time.Now())
+	if len(sos) != 2 {
+		t.Fatalf("disaggregated ScaledObjects = %d, want 2", len(sos))
+	}
+}
+
+func TestF13StorageURIAndSpotToleration(t *testing.T) {
+	svc := baseService()
+	svc.Spec.ModelRef = v1.ModelRef{
+		StorageURI:           "s3://models-bucket/qwen3-32b",
+		CredentialsSecretRef: "s3-creds",
+	}
+	svc.Spec.BillingMode = v1.BillingModeSpot
+	svc.Spec.FallbackServiceRef = &v1.ObjectRef{Name: "qwen3-ondemand-backup"}
+	svc.Spec.Routing = &v1.InferRoutingSpec{ModelName: "Qwen/Qwen3-32B"}
+
+	if err := ValidateInferenceService(svc); err != nil {
+		t.Fatalf("ValidateInferenceService unexpected error: %v", err)
+	}
+	podSpec := RenderDeployments(svc, ModelMountSpec{})[0].Spec.Template.Spec
+	if len(podSpec.InitContainers) != 1 || podSpec.InitContainers[0].Name != "model-fetcher" {
+		t.Fatalf("expected model-fetcher initContainer, got %+v", podSpec.InitContainers)
+	}
+	if len(podSpec.InitContainers[0].EnvFrom) != 1 ||
+		podSpec.InitContainers[0].EnvFrom[0].SecretRef.Name != "s3-creds" {
+		t.Errorf("expected s3-creds secret envFrom, got %+v", podSpec.InitContainers[0].EnvFrom)
+	}
+	hasSpotTol := false
+	for _, tol := range podSpec.Tolerations {
+		if tol.Key == "scclabs.dev/spot" {
+			hasSpotTol = true
+		}
+	}
+	if !hasSpotTol {
+		t.Errorf("expected automatic Spot toleration, got %+v", podSpec.Tolerations)
+	}
+	mroute := RenderModelRoute(svc)
+	if mroute.Spec.FallbackServiceRef == nil || mroute.Spec.FallbackServiceRef.Name != "qwen3-ondemand-backup" {
+		t.Errorf("expected fallbackServiceRef propagated to ModelRoute, got %+v", mroute.Spec.FallbackServiceRef)
+	}
+
+	// Reject unsafe storageUri.
+	bad := baseService()
+	bad.Spec.ModelRef.StorageURI = "s3://bucket/a;rm -rf /"
+	if err := ValidateInferenceService(bad); err == nil {
+		t.Errorf("expected validation error for shell characters in storageUri")
+	}
+}
