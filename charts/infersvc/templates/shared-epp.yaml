@@ -69,11 +69,22 @@ spec:
         - name: epp
           image: {{ .Values.epp.shared.image }}
           args:
-            - --endpoint-selector=infer.scclabs.dev/serving=true
+            - --pool-name={{ .Values.epp.shared.serviceName }}
+            - --pool-namespace={{ .Release.Namespace }}
+            - --pool-group=inference.networking.k8s.io
             - --grpc-port=9002
             - --grpc-health-port=9003
             - --metrics-endpoint-auth=false
             - --tracing=false
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           ports:
             - name: grpc
               containerPort: 9002
