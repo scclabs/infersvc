@@ -23,7 +23,6 @@ kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.a
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --version 0.3.3 \
   --namespace infersvc-system --create-namespace
 ```
 
@@ -38,10 +37,10 @@ kubectl get crd | grep infer.scclabs.dev
 
 预期：Pod 为 `Running`；输出 5 个 CRD（`inferenceservices`、`lorabindings`、`rolloutchannels`、`modelroutes`、`tokenratelimitpolicies`）。
 
-升级时替换 `--version` 并保留 `--reuse-values`；卸载时 CRD 默认保留：
+升级时保留 `--reuse-values`（如需锁定版本可额外传入 `--version <version>`）；卸载时 CRD 默认保留：
 
 ```bash
-helm upgrade infersvc oci://ghcr.io/scclabs/charts/infersvc --version 0.3.3 -n infersvc-system --reuse-values
+helm upgrade infersvc oci://ghcr.io/scclabs/charts/infersvc -n infersvc-system --reuse-values
 helm uninstall infersvc -n infersvc-system
 ```
 
@@ -69,7 +68,7 @@ metadata:
   namespace: default
 spec:
   engine:
-    image: vllm/vllm-openai:v0.9.2
+    image: vllm/vllm-openai:latest
   modelRef:
     # 二选一：未装 ModelHub 用 pvcName；已安装则改用 name
     pvcName: models-pvc
@@ -160,7 +159,7 @@ kubectl get inferencepools.inference.networking.k8s.io -A
 | 多租户 LoRA | `poolMode: SharedMultiLoRA` + `LoRABinding` | `infer_v1alpha1_lorabinding.yaml` |
 | 用户限速 | `TokenRateLimitPolicy` | `infer_v1alpha1_tokenratelimitpolicy.yaml` |
 
-仅多机拓扑需要 LeaderWorkerSet（分离拓扑用普通 Deployment，不需要 LWS）；多机仅支持 vLLM（Ray），且 `tensorParallelSize × pipelineParallelSize = 组大小 × 每节点 GPU 数`。
+仅多机拓扑需要 LeaderWorkerSet（分离拓扑用普通 Deployment，不需要 LWS）；多机支持 vLLM（Ray）与 SGLang（原生分布式），且 `tensorParallelSize × pipelineParallelSize = 组大小 × 每节点 GPU 数`。
 
 ## 7. 排障速查
 

@@ -21,4 +21,4 @@ kubectl get httproutes.gateway.networking.k8s.io -A
 | `phase=WarmingCache` | 检查对应 `ModelHub` `ModelCache` 是否已 `Ready` |
 | `CompanionsReady=False` | 检查 `spec.routing`/`rateLimit`/`loras` 目标网关或制品配置 |
 | `LoRABinding` 创建被 Webhook 拒绝 | 检查 `loraSpec.rank` 是否超出基座 `maxLoRARank`，或 `baseModelRef.ociDigest` 与基座 `activeModelDigest` 不一致 |
-| EPP 日志持续输出 `vllm:kv_cache_usage_perc not found` | 检查引擎版本是否低于 `vllm v0.9.2`（参见 [`architecture.md`](architecture.md#epp-指标映射与引擎版本兼容性)） |
+| EPP 日志持续输出 `vllm:kv_cache_usage_perc not found` | 检查引擎镜像是否过旧而不支持 `vllm:kv_cache_usage_perc`（参见 [`architecture.md`](architecture.md#epp-指标映射与引擎版本兼容性)） |

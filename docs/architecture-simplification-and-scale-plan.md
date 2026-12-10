@@ -44,7 +44,7 @@
 
 | 清理项 | 位置 | 问题 | 清理方案 |
 | --- | --- | --- | --- |
-| 旧版 LWS 同名清理 | `inferenceservice_controller.go:459-468, 489-513` (`deleteLegacyLeaderWorkerSet`) | 每次 MultiNode Reconcile 绕过缓存直连 APIServer `Get` 一次 | 发布 v0.4.0 迁出窗口后彻底删除，改为一次性升级脚本 |
+| 旧版 LWS 同名清理 | `inferenceservice_controller.go:459-468, 489-513` (`deleteLegacyLeaderWorkerSet`) | 每次 MultiNode Reconcile 绕过缓存直连 APIServer `Get` 一次 | 迁出窗口后彻底删除，改为一次性升级脚本 |
 | 旧版 `kubeport.scclabs.dev/*` 伴生接管 | `internal/controller/companions.go:35-41, 100-142` (`adoptLegacyCompanion`) | 每次伴生对象调谐前执行额外检查逻辑与代码复杂度 | 提供独立迁移命令后从主控制器移除 |
 | `InstanceType` 旧版字段兼容 | `pkg/inferpack/instancetype.go:87, 158, 257` (`gpuType`, 布尔 `rdma`, 单数 `toleration`) | 三套解析分支增加维护成本 | 收敛为单一标准 schema（`gpuModel`, 对象 `rdma`, 列表 `tolerations`） |
 | 废弃标签 `workspace.scclabs.dev/project` | `api/v1alpha1/common_types.go:27` | 与 `workspace.scclabs.dev/name` 重复 | 移出核心代码，交由通用前缀透传 |
@@ -70,7 +70,7 @@
 1. **文档滞后于代码（F1~F13）**：
    - `docs/crd.md`、`docs/architecture.md`、`docs/deployment.md`、`docs/operations.md`、`README.md` 尚未补充已合入的 `availability`（PDB/Graceful Shutdown）、`engine.probes`（含 Triton `/v2/health/*` 与 `LivenessProbe`）、`scheduling` 高级字段、`networkPolicy`、`modelRef.storageUri`、`ScaledToZero`、`ModelRoute` 默认 `InferencePool` 后端与 timeouts/CORS、全量 5 个 Admission Webhooks、`ServiceMonitor` 与 `infersvc_*` Metrics。
 2. **Chart 版本与 Makefile 硬编码漂移**：
-   - `Makefile` 中 `CHART_VERSION ?= 0.3.3` 与 `charts/infersvc/Chart.yaml` 需通过单源读取避免发版不同步。
+   - `Makefile` 中硬编码的 `CHART_VERSION` 与 `charts/infersvc/Chart.yaml` 需通过单源读取避免发版不同步。
 3. **状态相等性比较遗漏字段**：
    - `equalServiceStatus`（`inferenceservice_controller.go:790`）未比较 `LastActiveTime`，而 `updateServiceStatus` 每次 `Ready` 都会写入 `LastActiveTime = &now`，接口语义与实现不一致。
 4. **文档中 `Pending` Phase 说明与 CRD 枚举冲突**：

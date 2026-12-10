@@ -23,7 +23,7 @@ spec:
     name: qwen3-32b-instruct-bf16        # 或使用 pvcName 直接挂载 PVC
   engine:
     type: vllm                           # vllm | sglang | triton
-    image: cr.example.com/public/vllm-openai:v0.9.2
+    image: cr.example.com/public/vllm-openai:latest
     maxModelLen: 32768
     gpuMemoryUtilization: "0.90"
   topology:
@@ -44,7 +44,7 @@ spec:
     kvCacheRoutingMode: Heuristic        # Heuristic | PreciseEvents
     enforceTenantCacheSalt: true
     cpuOffloadGiB: 32
-    eppImage: ""                         # 缺省 registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0
+    eppImage: ""                         # 缺省使用算子内置默认 EPP 镜像
   multiLoRA:
     enabled: true
     maxActiveLoRAsPerReplica: 16
