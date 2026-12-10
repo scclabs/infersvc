@@ -1,9 +1,55 @@
 ---
 apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: mutating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /mutate-infer-scclabs-dev-v1alpha1-inferenceservice
+  failurePolicy: Ignore
+  name: minferenceservice.kb.io
+  rules:
+  - apiGroups:
+    - infer.scclabs.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - inferenceservices
+  sideEffects: None
+---
+apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
   name: validating-webhook-configuration
 webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-infer-scclabs-dev-v1alpha1-inferenceservice
+  failurePolicy: Fail
+  name: vinferenceservice.kb.io
+  rules:
+  - apiGroups:
+    - infer.scclabs.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - inferenceservices
+  sideEffects: None
 - admissionReviewVersions:
   - v1
   clientConfig:
@@ -23,4 +69,64 @@ webhooks:
     - UPDATE
     resources:
     - lorabindings
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-infer-scclabs-dev-v1alpha1-modelroute
+  failurePolicy: Fail
+  name: vmodelroute.kb.io
+  rules:
+  - apiGroups:
+    - infer.scclabs.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - modelroutes
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-infer-scclabs-dev-v1alpha1-rolloutchannel
+  failurePolicy: Fail
+  name: vrolloutchannel.kb.io
+  rules:
+  - apiGroups:
+    - infer.scclabs.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - rolloutchannels
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-infer-scclabs-dev-v1alpha1-tokenratelimitpolicy
+  failurePolicy: Fail
+  name: vtokenratelimitpolicy.kb.io
+  rules:
+  - apiGroups:
+    - infer.scclabs.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - tokenratelimitpolicies
   sideEffects: None

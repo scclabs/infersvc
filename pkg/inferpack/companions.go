@@ -73,7 +73,10 @@ func CompanionLabels(svc *v1.InferenceService, kind string) map[string]string {
 }
 
 // RenderModelRoute builds the ModelRoute companion for svc, or nil when
-// spec.routing is absent or disabled.
+// spec.routing is absent or disabled. When canary rollout is active and ready,
+// traffic is split between the primary pool and the canary Service according to
+// spec.rollout.canaryWeight. When scaled to zero with an activator configured,
+// traffic temporarily routes to the activator Service to wake the pool.
 func RenderModelRoute(svc *v1.InferenceService) *v1.ModelRoute {
 	routing := svc.Spec.Routing
 	if routing == nil || !enabledDefaultTrue(routing.Enabled) {
@@ -87,6 +90,42 @@ func RenderModelRoute(svc *v1.InferenceService) *v1.ModelRoute {
 	if visibility == "" {
 		visibility = v1.RouteVisibilityTenantPrivate
 	}
+
+	var backends []v1.RouteBackend
+	if svc.Status.Phase == v1.ServicePhaseScaledToZero &&
+		svc.Spec.Autoscaling != nil &&
+		strings.TrimSpace(svc.Spec.Autoscaling.ScaleToZeroActivatorService) != "" {
+		activatorName := strings.TrimSpace(svc.Spec.Autoscaling.ScaleToZeroActivatorService)
+		backends = []v1.RouteBackend{{
+			ServiceRef:  v1.ObjectRef{Name: activatorName, Namespace: svc.Namespace},
+			BackendKind: v1.RouteBackendService,
+			Weight:      defaultRouteWeight,
+		}}
+	} else if IsCanaryActive(svc) && svc.Status.CanaryReadyReplicas > 0 {
+		canaryW := min(max(svc.Spec.Rollout.CanaryWeight, 0), 100)
+		primaryW := 100 - canaryW
+		if primaryW > 0 {
+			backends = append(backends, v1.RouteBackend{
+				ServiceRef:  v1.ObjectRef{Name: svc.Name, Namespace: svc.Namespace},
+				BackendKind: routing.BackendKind,
+				Weight:      primaryW,
+			})
+		}
+		if canaryW > 0 {
+			backends = append(backends, v1.RouteBackend{
+				ServiceRef:  v1.ObjectRef{Name: CanaryServiceName(svc.Name), Namespace: svc.Namespace},
+				BackendKind: v1.RouteBackendService,
+				Weight:      canaryW,
+			})
+		}
+	} else {
+		backends = []v1.RouteBackend{{
+			ServiceRef:  v1.ObjectRef{Name: svc.Name, Namespace: svc.Namespace},
+			BackendKind: routing.BackendKind,
+			Weight:      defaultRouteWeight,
+		}}
+	}
+
 	route := &v1.ModelRoute{
 		TypeMeta: metav1.TypeMeta{APIVersion: v1.GroupVersion.String(), Kind: "ModelRoute"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -95,14 +134,14 @@ func RenderModelRoute(svc *v1.InferenceService) *v1.ModelRoute {
 			Labels:    CompanionLabels(svc, "ModelRoute"),
 		},
 		Spec: v1.ModelRouteSpec{
-			ModelName:  modelName,
-			Visibility: visibility,
-			GatewayRef: routing.GatewayRef,
-			Pricing:    routing.Pricing,
-			Backends: []v1.RouteBackend{{
-				ServiceRef: v1.ObjectRef{Name: svc.Name, Namespace: svc.Namespace},
-				Weight:     defaultRouteWeight,
-			}},
+			ModelName:             modelName,
+			Visibility:            visibility,
+			GatewayRef:            routing.GatewayRef,
+			Pricing:               routing.Pricing,
+			Hostnames:             routing.Hostnames,
+			RequestTimeoutSeconds: routing.RequestTimeoutSeconds,
+			Backends:              backends,
+			FallbackServiceRef:    svc.Spec.FallbackServiceRef,
 		},
 	}
 	return route

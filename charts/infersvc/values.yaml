@@ -14,10 +14,27 @@ crds:
   install: true
   keep: true
 
-# Admission webhook for LoRABinding. Requires cert-manager in the cluster; it
+# Admission webhooks for all CRDs. Requires cert-manager in the cluster; it
 # issues the serving certificate and injects the webhook CA bundle.
 webhook:
   enabled: false
+
+# Default Prometheus address used by KEDA ScaledObject triggers when not overridden per CR.
+prometheusAddress: "http://prometheus-operated.monitoring.svc:9090"
+
+# Enable direct HTTP engine control calls in RolloutChannel.
+rolloutHTTPControl: false
+
+metrics:
+  enabled: true
+  port: 8080
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}
 
 rbac:
   create: true

@@ -56,10 +56,23 @@ spec:
             description: ModelRouteSpec exposes a logical model name over Gateway
               API HTTPRoute + weighted pools.
             properties:
+              backendRequestTimeoutSeconds:
+                description: BackendRequestTimeoutSeconds sets Gateway API HTTPRoute
+                  timeouts.backendRequest.
+                format: int32
+                minimum: 0
+                type: integer
               backends:
                 items:
                   description: RouteBackend assigns traffic weight to a target InferenceService.
                   properties:
+                    backendKind:
+                      description: BackendKind selects whether this backend targets
+                        an InferencePool (default) or a Service.
+                      enum:
+                      - InferencePool
+                      - Service
+                      type: string
                     serviceRef:
                       description: ObjectRef identifies a namespaced Kubernetes object.
                       properties:
@@ -85,6 +98,26 @@ spec:
                   type: object
                 minItems: 1
                 type: array
+              cors:
+                description: CORS optionally adds a CORS response filter to the HTTPRoute.
+                properties:
+                  allowHeaders:
+                    items:
+                      type: string
+                    type: array
+                  allowMethods:
+                    items:
+                      type: string
+                    type: array
+                  allowOrigins:
+                    items:
+                      type: string
+                    type: array
+                  maxAgeSeconds:
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
               fallbackServiceRef:
                 description: ObjectRef identifies a namespaced Kubernetes object.
                 properties:
@@ -113,6 +146,12 @@ spec:
                 required:
                 - name
                 type: object
+              hostnames:
+                description: Hostnames optionally restricts the HTTPRoute to these
+                  hostnames.
+                items:
+                  type: string
+                type: array
               modelName:
                 minLength: 1
                 type: string
@@ -127,6 +166,12 @@ spec:
                   outputPricePerMillion:
                     type: string
                 type: object
+              requestTimeoutSeconds:
+                description: RequestTimeoutSeconds sets Gateway API HTTPRoute timeouts.request
+                  (default 300s).
+                format: int32
+                minimum: 0
+                type: integer
               visibility:
                 default: TenantPrivate
                 enum:

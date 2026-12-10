@@ -45,9 +45,33 @@ type ModelPricingSpec struct {
 	OutputPricePerMillion      string `json:"outputPricePerMillion,omitempty"`
 }
 
+// +kubebuilder:validation:Enum=InferencePool;Service
+type RouteBackendKind string
+
+const (
+	RouteBackendInferencePool RouteBackendKind = "InferencePool"
+	RouteBackendService       RouteBackendKind = "Service"
+)
+
+// RouteCORSSpec configures Gateway API HTTPRoute CORS headers.
+type RouteCORSSpec struct {
+	// +optional
+	AllowOrigins []string `json:"allowOrigins,omitempty"`
+	// +optional
+	AllowMethods []string `json:"allowMethods,omitempty"`
+	// +optional
+	AllowHeaders []string `json:"allowHeaders,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxAgeSeconds int32 `json:"maxAgeSeconds,omitempty"`
+}
+
 // RouteBackend assigns traffic weight to a target InferenceService.
 type RouteBackend struct {
 	ServiceRef ObjectRef `json:"serviceRef"`
+	// BackendKind selects whether this backend targets an InferencePool (default) or a Service.
+	// +optional
+	BackendKind RouteBackendKind `json:"backendKind,omitempty"`
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=1000
 	Weight int32 `json:"weight"`
@@ -64,6 +88,20 @@ type ModelRouteSpec struct {
 	GatewayRef *ObjectRef `json:"gatewayRef,omitempty"`
 	// +optional
 	Pricing *ModelPricingSpec `json:"pricing,omitempty"`
+	// Hostnames optionally restricts the HTTPRoute to these hostnames.
+	// +optional
+	Hostnames []string `json:"hostnames,omitempty"`
+	// RequestTimeoutSeconds sets Gateway API HTTPRoute timeouts.request (default 300s).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RequestTimeoutSeconds int32 `json:"requestTimeoutSeconds,omitempty"`
+	// BackendRequestTimeoutSeconds sets Gateway API HTTPRoute timeouts.backendRequest.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	BackendRequestTimeoutSeconds int32 `json:"backendRequestTimeoutSeconds,omitempty"`
+	// CORS optionally adds a CORS response filter to the HTTPRoute.
+	// +optional
+	CORS *RouteCORSSpec `json:"cors,omitempty"`
 	// +kubebuilder:validation:MinItems=1
 	Backends []RouteBackend `json:"backends"`
 	// +optional

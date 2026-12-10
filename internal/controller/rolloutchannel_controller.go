@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -28,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,15 +37,24 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/metrics"
+	"github.com/scclabs/infersvc/internal/rollout"
+	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
-const rolloutChannelServiceIndex = "spec.rolloutServiceRef"
+const (
+	rolloutChannelServiceIndex = "spec.rolloutServiceRef"
+	rolloutProtocolNCCL        = "nccl-rdma"
+	rolloutProtocolNIXL        = "nixl-rdma"
+)
 
 // RolloutChannelReconciler coordinates RL actor-to-inference rollout weight barriers.
 type RolloutChannelReconciler struct {
 	client.Client
 	APIReader               client.Reader
 	Scheme                  *runtime.Scheme
+	Recorder                events.EventRecorder
+	Coordinator             rollout.Coordinator
 	MaxConcurrentReconciles int
 }
 
@@ -63,7 +74,7 @@ func (r *RolloutChannelReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "InvalidTransport",
 			"spec.transport.drainTimeoutSeconds must be non-negative")
 	}
-	if p := ch.Spec.Transport.Protocol; p != "" && p != "nccl-rdma" && p != "nixl-rdma" {
+	if p := ch.Spec.Transport.Protocol; p != "" && p != rolloutProtocolNCCL && p != rolloutProtocolNIXL {
 		return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "InvalidTransport",
 			fmt.Sprintf("Unsupported rollout transport protocol %q", p))
 	}
@@ -122,15 +133,50 @@ func (r *RolloutChannelReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			"Target InferenceService poolMode must be RLRollout")
 	}
 
-	if ch.Spec.TargetPolicyVersion != "" && ch.Spec.TargetPolicyVersion != ch.Status.ActivePolicyVersion {
-		ch.Status.ActivePolicyVersion = ch.Spec.TargetPolicyVersion
-		ch.Status.TotalSyncCount++
-	}
-
 	protocol := ch.Spec.Transport.Protocol
 	if protocol == "" {
-		protocol = "nccl-rdma"
+		protocol = rolloutProtocolNCCL
 	}
+
+	if ch.Spec.TargetPolicyVersion != "" && ch.Spec.TargetPolicyVersion != ch.Status.ActivePolicyVersion {
+		coord := r.Coordinator
+		if coord == nil {
+			coord = rollout.NoopCoordinator{}
+		}
+		flushKV := true
+		if ch.Spec.Transport.FlushEPPAndEngineKVCache != nil {
+			flushKV = *ch.Spec.Transport.FlushEPPAndEngineKVCache
+		}
+		syncReq := rollout.SyncRequest{
+			Namespace:                svcNS,
+			RolloutServiceName:       ch.Spec.RolloutServiceRef.Name,
+			EngineEndpoint:           fmt.Sprintf("http://%s.%s.svc:%d", ch.Spec.RolloutServiceRef.Name, svcNS, inferpack.DefaultServingPort),
+			Protocol:                 protocol,
+			TargetPolicyVersion:      ch.Spec.TargetPolicyVersion,
+			DrainTimeout:             time.Duration(ch.Spec.Transport.DrainTimeoutSeconds) * time.Second,
+			AbortInFlightOnTimeout:   ch.Spec.Transport.AbortInFlightOnTimeout,
+			FlushEPPAndEngineKVCache: flushKV,
+		}
+		started := time.Now()
+		ch.Status.Phase = v1.RolloutChannelDraining
+		if err := coord.Drain(ctx, syncReq); err != nil {
+			return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "DrainFailed", err.Error())
+		}
+		ch.Status.Phase = v1.RolloutChannelSyncingWeights
+		if err := coord.SyncWeights(ctx, syncReq); err != nil {
+			return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "WeightSyncFailed", err.Error())
+		}
+		ch.Status.Phase = v1.RolloutChannelFlushingCache
+		if err := coord.FlushCache(ctx, syncReq); err != nil {
+			return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "CacheFlushFailed", err.Error())
+		}
+		ch.Status.ActivePolicyVersion = ch.Spec.TargetPolicyVersion
+		ch.Status.TotalSyncCount++
+		ch.Status.LastSyncDurationMilliseconds = time.Since(started).Milliseconds()
+		recordEvent(r.Recorder, &ch, corev1.EventTypeNormal, "PolicySynced", "SyncWeights",
+			fmt.Sprintf("Synchronized rollout policy version %s", ch.Status.ActivePolicyVersion))
+	}
+
 	payload, _ := json.Marshal(map[string]any{
 		"trainTask":     v1.ObjectRef{Namespace: trainNS, Name: ch.Spec.TrainTaskRef.Name},
 		"rolloutPool":   v1.ObjectRef{Namespace: svcNS, Name: ch.Spec.RolloutServiceRef.Name},
@@ -183,6 +229,8 @@ func (r *RolloutChannelReconciler) faultChannel(
 		Type: condReady, Status: metav1.ConditionFalse, Reason: reason,
 		Message: msg, ObservedGeneration: ch.Generation,
 	})
+	recordEvent(r.Recorder, ch, corev1.EventTypeWarning, reason, "Reconcile", msg)
+	metrics.ReconcileErrors.WithLabelValues("rolloutchannel", reason).Inc()
 	if !equality.Semantic.DeepEqual(origStatus, &ch.Status) {
 		return r.Status().Update(ctx, ch)
 	}

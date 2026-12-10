@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/metrics"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -48,6 +51,7 @@ type ModelRouteReconciler struct {
 	client.Client
 	APIReader               client.Reader
 	Scheme                  *runtime.Scheme
+	Recorder                events.EventRecorder
 	MaxConcurrentReconciles int
 }
 
@@ -64,6 +68,24 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	route.Status.ObservedGeneration = route.Generation
 	route.Status.HTTPRouteName = inferpack.HTTPRouteName(route.Name)
 
+	if err := inferpack.ValidateModelRoute(&route); err != nil {
+		if delErr := r.deleteOwnedHTTPRoute(ctx, &route); delErr != nil {
+			return ctrl.Result{}, delErr
+		}
+		route.Status.Phase = v1.ModelRouteDegraded
+		route.Status.Message = err.Error()
+		meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
+			Type: condReady, Status: metav1.ConditionFalse, Reason: "InvalidSpec",
+			Message: err.Error(), ObservedGeneration: route.Generation,
+		})
+		recordEvent(r.Recorder, &route, corev1.EventTypeWarning, "InvalidSpec", "ValidateSpec", err.Error())
+		metrics.ReconcileErrors.WithLabelValues("modelroute", "InvalidSpec").Inc()
+		if !equality.Semantic.DeepEqual(origStatus, &route.Status) {
+			return ctrl.Result{}, r.Status().Update(ctx, &route)
+		}
+		return ctrl.Result{}, nil
+	}
+
 	if err := r.validateCrossNamespaceBackends(ctx, &route); err != nil {
 		if delErr := r.deleteOwnedHTTPRoute(ctx, &route); delErr != nil {
 			return ctrl.Result{}, delErr
@@ -74,6 +96,8 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			Type: condReady, Status: metav1.ConditionFalse, Reason: crossNamespaceDeniedReason,
 			Message: err.Error(), ObservedGeneration: route.Generation,
 		})
+		recordEvent(r.Recorder, &route, corev1.EventTypeWarning, crossNamespaceDeniedReason, "Authorize", err.Error())
+		metrics.ReconcileErrors.WithLabelValues("modelroute", crossNamespaceDeniedReason).Inc()
 		if !equality.Semantic.DeepEqual(origStatus, &route.Status) {
 			return ctrl.Result{}, r.Status().Update(ctx, &route)
 		}
@@ -126,9 +150,16 @@ func (r *ModelRouteReconciler) validateCrossNamespaceBackends(ctx context.Contex
 			return authErr
 		}
 		if !allowed {
-			// Also accept standard Gateway API ReferenceGrant (HTTPRoute -> Service).
+			// Also accept standard Gateway API ReferenceGrant (HTTPRoute -> Service or InferencePool).
 			allowed, authErr = checkReferenceGrants(ctx, reader, route.Namespace, gatewayAPIGroup,
 				"HTTPRoute", "", "Service", refNS, ref.Name)
+			if authErr != nil {
+				return authErr
+			}
+		}
+		if !allowed {
+			allowed, authErr = checkReferenceGrants(ctx, reader, route.Namespace, gatewayAPIGroup,
+				"HTTPRoute", inferpack.InferencePoolGroup, "InferencePool", refNS, inferpack.InferencePoolName(ref.Name))
 			if authErr != nil {
 				return authErr
 			}
